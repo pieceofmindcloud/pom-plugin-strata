@@ -28,9 +28,19 @@ type ScopedApi = {
   rpc: <T = unknown>(op: string, params?: unknown) => Promise<T>;
 };
 
+/** The POM's log terminal (`components.Terminal`, host version 9). */
+export type HostTerminal = ComponentType<{
+  lines: Array<string | { source?: string; time?: string; level?: string; text: string }>;
+  loading?: boolean;
+  empty?: { title: string; hint?: string };
+  compact?: boolean;
+  className?: string;
+}>;
+
 type PomHost = {
   version?: number;
   ui: HostUi;
+  components?: { Terminal?: HostTerminal };
   format: { bytes: (value: number | null | undefined) => string };
   hooks: { useI18n: I18nHook };
   plugin?: (code: string) => ScopedApi;
@@ -40,6 +50,12 @@ function host(): PomHost {
   const current = (globalThis as typeof globalThis & { __POM_HOST__?: PomHost }).__POM_HOST__;
   if (!current) throw new Error("POM host SDK is not installed");
   return current;
+}
+
+/** The POM's log terminal, or `null` on a host older than version 9. */
+export function hostTerminal(): HostTerminal | null {
+  const current = (globalThis as typeof globalThis & { __POM_HOST__?: PomHost }).__POM_HOST__;
+  return current?.components?.Terminal ?? null;
 }
 
 /** The POM's own components, so the screen looks like the rest of the panel. */

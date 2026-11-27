@@ -252,6 +252,15 @@ fn query_inner(state: &PluginState, request: &[u8]) -> Result<Value, String> {
             }
             Ok(status)
         }
+        // Strata's own progress lines for the POM's Logs screen (`rpc.logs`, `{service, lines}` -> `{lines}`):
+        // an admin, or this machine's worker. Never a prompt (see `rpc.status`).
+        "rpc.logs" => {
+            if request["profile"] != "admin" && request["profile"] != "worker" {
+                return Ok(json!({"error": "only an admin or this machine's worker reads the engine log"}));
+            }
+            let lines = request["params"]["lines"].as_u64().unwrap_or(500).clamp(1, 2000) as usize;
+            Ok(json!({"lines": engine(state)?.log_tail(lines)}))
+        }
         "ui.manifest" => ui_manifest(),
         "ui.asset" => {
             let path = request["path"].as_str().ok_or("asset path is missing")?;
@@ -404,6 +413,15 @@ mod tests {
 
     fn query_json(state: &PluginState, request: Value) -> Result<Value, String> {
         query_inner(state, &serde_json::to_vec(&request).unwrap())
+    }
+
+    #[test]
+    fn the_engine_log_is_refused_to_a_visitor() {
+        let state = offline_state();
+        let refused = query_json(&state, json!({"operation": "rpc.logs", "profile": "visitor", "params": {}})).unwrap();
+        assert!(refused["error"].is_string());
+        // An admin passes the profile check and reaches the engine, absent here.
+        assert!(query_json(&state, json!({"operation": "rpc.logs", "profile": "admin", "params": {}})).is_err());
     }
 
     #[test]

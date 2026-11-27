@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { rpc, ui, usePluginI18n } from "../host/runtime";
+import { hostTerminal, rpc, ui, usePluginI18n } from "../host/runtime";
 
 export type State = "idle" | "installing" | "preparing" | "loading" | "ready" | "stopping" | "error";
 
@@ -183,9 +183,34 @@ const NEAR_BOTTOM = 32;
 /** Strata's own tag at the start of a line: `[pom]`, `[strata]`, `strata serve:`. */
 const TAG = /^(\[[a-z]+\]|strata [a-z]+:)/;
 
-/** Strata's log as a terminal filling the rest of the screen, as the POM's deployment log console: it follows
- * the end while it is at the end, stops when the reader scrolls up, and copies what it shows. */
+/** Strata's log on the POM's own terminal (host 9): the same drawing as the cluster console and the Logs
+ * screen, Strata's tag as the line's source. An older POM gets the plugin's own terminal below. */
 function LogTerminal({ lines }: { lines: string[] }) {
+  const Terminal = hostTerminal();
+  if (!Terminal) return <OwnLogTerminal lines={lines} />;
+  return <HostLogTerminal Terminal={Terminal} lines={lines} />;
+}
+
+function HostLogTerminal({ Terminal, lines }: { Terminal: NonNullable<ReturnType<typeof hostTerminal>>; lines: string[] }) {
+  const { t } = usePluginI18n();
+  const { Panel, PanelHeader, Badge } = ui();
+  const records = lines.map((line) => {
+    const tag = TAG.exec(line)?.[0];
+    return tag ? { source: tag, text: line.slice(tag.length).trimStart() } : line;
+  });
+  return (
+    <Panel className="pb-panel pb-log-panel">
+      <PanelHeader title={t("log")} actions={<Badge tone="aqua">{t("live")}</Badge>} />
+      <div className="pb-term-host">
+        <Terminal lines={records} empty={{ title: t("none") }} />
+      </div>
+    </Panel>
+  );
+}
+
+/** The plugin's own terminal, for a POM older than host version 9: it follows the end while it is at the end,
+ * stops when the reader scrolls up, and copies what it shows. */
+function OwnLogTerminal({ lines }: { lines: string[] }) {
   const { t } = usePluginI18n();
   const { Panel, PanelHeader, Badge } = ui();
   const terminal = useRef<HTMLDivElement>(null);

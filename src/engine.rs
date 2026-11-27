@@ -453,6 +453,8 @@ impl Snapshot {
             "id": "strata",
             "kind": "inference",
             "name": "Strata",
+            // The POM's Logs screen gives Strata a tab, read through `rpc.logs`.
+            "logs": true,
             "status": status,
             "version": self.runtime_version,
             "detail": detail.map(|text| text.chars().take(190).collect::<String>()),

@@ -60,6 +60,13 @@
 }
 
 /* A terminal, as the POM's deployment log console. */
+/* The POM's terminal (host 9) fills the rest of the panel and scrolls inside. */
+.pb-term-host {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .pb-term-wrap {
   position: relative;
   flex: 1 1 auto;
