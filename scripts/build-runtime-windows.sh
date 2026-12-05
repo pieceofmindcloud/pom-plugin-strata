@@ -8,7 +8,8 @@
 # or ilammy/msvc-dev-cmd in CI), the CUDA toolkit in CUDA_PATH, cmake and ninja.
 #
 # Layout, the Linux one with Windows names:
-#   engine/strata.exe, engine/strata-dsv41.exe, engine/strata-vision.exe and
+#   engine/strata.exe, engine/strata-q4-lite.exe (the q4_lite build, Qwen4-35B-A3B),
+#   engine/strata-inkling.exe when it builds, engine/strata-vision.exe and
 #   the DLLs they load, beside them: Strata's own and cuBLAS (Windows has no
 #   static cuBLAS; cudart is static), so a node needs only the NVIDIA driver
 #   python/                     a standalone CPython 3.12 (python/python.exe)
@@ -55,22 +56,32 @@ if [[ -n "${ENGINE_KEY:-}" && -f "$engine_cache/ENGINE.key" && "$(cat "$engine_c
   cp -a "$engine_cache/engine/." "$out.tmp/engine/"
 else
   echo "== engine: CUDA $("$CUDA_PATH/bin/nvcc.exe" --version | sed -n 's/.*release \([0-9.]*\).*/\1/p'), archs $archs"
-  build="$cache/build"
-  cmake -G Ninja "${launcher[@]}" -S "$(win "$src")" -B "$(win "$build")" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DSTRATA_ENABLE_CUDA=ON \
-    -DSTRATA_BUILD_TESTS=OFF \
-    -DSTRATA_PORTABLE=ON \
-    -DSTRATA_Q6K_EXPERTS=ON \
-    -DSTRATA_MMQ_KQUANTS=ON \
-    -DSTRATA_BUILD_DSV41=ON \
-    -DCMAKE_CUDA_ARCHITECTURES="$archs" \
-    -DCMAKE_CUDA_RUNTIME_LIBRARY=Static \
-    -DCMAKE_CUDA_COMPILER="$(win "$CUDA_PATH/bin/nvcc.exe")" \
-    -DCUDAToolkit_ROOT="$(win "$CUDA_PATH")" \
-    -DSTRATA_GGML_DIR="$(win "$src/third_party/llama.cpp")"
-  cmake --build "$(win "$build")" --target strata strata-dsv41 -j "$jobs"
-  cp "$build/strata.exe" "$build/strata-dsv41.exe" "$out.tmp/engine/"
+  build="$cache/build-engine"
+  # engine/ holds the CMake project and its vendored ggml (Strata's tools/packaging/build_cuda_windows.py)
+  common=(-DCMAKE_BUILD_TYPE=Release
+    -DSTRATA_ENABLE_CUDA=ON
+    -DSTRATA_BUILD_TESTS=OFF
+    -DSTRATA_PORTABLE=ON
+    -DSTRATA_Q6K_EXPERTS=ON
+    -DCMAKE_CUDA_ARCHITECTURES="$archs"
+    -DCMAKE_CUDA_RUNTIME_LIBRARY=Static
+    -DCMAKE_CUDA_COMPILER="$(win "$CUDA_PATH/bin/nvcc.exe")"
+    -DCUDAToolkit_ROOT="$(win "$CUDA_PATH")")
+  cmake -G Ninja "${launcher[@]}" -S "$(win "$src/engine")" -B "$(win "$build")" "${common[@]}" -DSTRATA_BUILD_INKLING=ON
+  cmake --build "$(win "$build")" --target strata -j "$jobs"
+  cp "$build/strata.exe" "$out.tmp/engine/"
+  # Inkling-2-Mini's own program: in the runtime when it builds on Windows, left out otherwise (the plugin says so).
+  if cmake --build "$(win "$build")" --target strata-inkling -j "$jobs"; then
+    inkling="$(find "$build" -name strata-inkling.exe | head -n 1)"
+    [[ -z "$inkling" ]] || cp "$inkling" "$out.tmp/engine/"
+  else
+    echo "== strata-inkling did not build on Windows: the runtime goes without it" >&2
+  fi
+  # Qwen4-35B-A3B: the same program built for the q4_lite shape.
+  cmake -G Ninja "${launcher[@]}" -S "$(win "$src/engine")" -B "$(win "$build-q4lite")" "${common[@]}" \
+    -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_INKLING=OFF
+  cmake --build "$(win "$build-q4lite")" --target strata -j "$jobs"
+  cp "$build-q4lite/strata.exe" "$out.tmp/engine/strata-q4-lite.exe"
   # Strata's own DLLs (strata_kq.dll and the like), then cuBLAS from the toolkit (bin/x64 from CUDA 13 on, bin before)
   find "$build" -maxdepth 1 -name '*.dll' -exec cp {} "$out.tmp/engine/" \;
   for dll in cublas64_ cublasLt64_; do
@@ -80,14 +91,15 @@ else
   done
 
   echo "== vision encoder (CPU)"
-  cmake -G Ninja "${launcher[@]}" -S "$(win "$src/tools/vision")" -B "$(win "$cache/build-vision")" \
+  cmake -G Ninja "${launcher[@]}" -S "$(win "$src/terminal/tools/vision")" -B "$(win "$cache/build-vision")" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DLLAMA_DIR="$(win "$src/third_party/llama.cpp")" \
     -DSTRATA_PORTABLE=ON \
     -DSTRATA_VISION_CUDA=OFF
   cmake --build "$(win "$cache/build-vision")" --target strata-vision -j "$jobs"
-  cp "$cache/build-vision/bin/strata-vision.exe" "$out.tmp/engine/"
-  find "$cache/build-vision/bin" -maxdepth 1 -name '*.dll' -exec cp {} "$out.tmp/engine/" \;
+  vision="$(find "$cache/build-vision" -name strata-vision.exe | head -n 1)"
+  [[ -n "$vision" ]] || { echo "build-runtime-windows: strata-vision.exe was not built" >&2; exit 1; }
+  cp "$vision" "$out.tmp/engine/"
+  find "$(dirname "$vision")" -maxdepth 1 -name '*.dll' -exec cp {} "$out.tmp/engine/" \;
 
   # the engine must start: a missing DLL fails here, not on a user's node (no GPU needed for --version)
   "$out.tmp/engine/strata-vision.exe" --version >/dev/null
@@ -99,10 +111,10 @@ else
 fi
 
 echo "== server and tools"
-cp -a "$src/serve" "$src/tools" "$src/data" "$src/LICENSE" "$out.tmp/strata/"
-for pkg in strata_control strata_cli; do [[ ! -d "$src/$pkg" ]] || cp -a "$src/$pkg" "$out.tmp/strata/"; done
-mkdir -p "$out.tmp/strata/third_party/llama.cpp"
-cp -a "$src/third_party/llama.cpp/gguf-py" "$out.tmp/strata/third_party/llama.cpp/"
+cp -a "$src/terminal/serve" "$src/terminal/tools" "$src/terminal/data" "$src/LICENSE" "$out.tmp/strata/"
+for pkg in strata_control strata_cli; do [[ ! -d "$src/terminal/$pkg" ]] || cp -a "$src/terminal/$pkg" "$out.tmp/strata/"; done
+mkdir -p "$out.tmp/strata/third_party"
+cp -a "$src/engine/third_party/strata-gguf-py" "$out.tmp/strata/third_party/"
 find "$out.tmp/strata" -name '__pycache__' -prune -exec rm -rf {} +
 find "$out.tmp/strata/serve" "$out.tmp/strata/strata_control" "$out.tmp/strata/strata_cli" -name 'test_*.py' -delete 2>/dev/null || true
 cp "$plugin/runtime/pom_strata_server.py" "$plugin/runtime/pom_sessions.py" "$out.tmp/"
@@ -111,7 +123,7 @@ echo "== python: standalone CPython 3.12 and the packages"
 fetch "$python_url" "$python_sha256" "$cache/downloads/cpython-windows.tar.gz"
 tar -xzf "$cache/downloads/cpython-windows.tar.gz" -C "$out.tmp"
 python="$out.tmp/python/python.exe"
-grep -vE '^\s*(#|$)|^(cmake|ninja)==' "$src/requirements.txt" > "$cache/requirements.txt"
+grep -vE '^\s*(#|$)|^(cmake|ninja)==' "$src/terminal/requirements.txt" > "$cache/requirements.txt"
 "$python" -m pip install --quiet --no-cache-dir --disable-pip-version-check \
   --only-binary=:all: --target "$(win "$out.tmp/pylib")" -r "$(win "$cache/requirements.txt")"
 
