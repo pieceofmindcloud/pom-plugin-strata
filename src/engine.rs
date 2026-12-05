@@ -10,6 +10,7 @@
 
 use crate::gguf;
 use crate::runtime;
+use crate::tuning;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -363,6 +364,14 @@ pub struct Snapshot {
     pub in_flight: u32,
     pub since: Instant,
     pub log: PathBuf,
+    /// What the loaded model can be calibrated as (a whole Flash-Next model): its tuning key and target.
+    pub tunable: Option<(String, tuning::Target)>,
+    /// The tuning entry the load applied, if any.
+    pub tuned: Option<String>,
+    /// A calibration is running (the engine is stopped meanwhile and loaded again after).
+    pub tuning: Option<(String, tuning::Target)>,
+    /// How the last calibration ended (the result file's content).
+    pub tune_last: Option<Value>,
 }
 
 impl Snapshot {
@@ -489,6 +498,8 @@ enum Command_ {
     Load(Box<LoadRequest>),
     Unload,
     Stop,
+    Tune,
+    TuneStop,
 }
 
 pub struct Engine {
@@ -546,6 +557,10 @@ impl Engine {
             in_flight: 0,
             since: Instant::now(),
             log: base.join("run/strata-server.log"),
+            tunable: None,
+            tuned: None,
+            tuning: None,
+            tune_last: None,
         }));
         let (commands, receiver) = channel();
         let thread_shared = Arc::clone(&shared);
@@ -576,6 +591,28 @@ impl Engine {
 
     pub fn unload(&self) {
         let _ = self.commands.send(Command_::Unload);
+    }
+
+    /// Calibrates the loaded model on this machine (the Tuning tab): the engine stops, Strata's calibration runs
+    /// with the same command line, its result is saved and the model is loaded again with it.
+    pub fn tune(&self) -> Result<(), String> {
+        let snapshot = self.snapshot();
+        if snapshot.tuning.is_some() {
+            return Err("a calibration is already running".into());
+        }
+        if snapshot.phase != Phase::Ready || snapshot.tunable.is_none() {
+            return Err(
+                "calibrate needs a whole Qwen3.8-Flash-Next model served by Strata on this machine"
+                    .into(),
+            );
+        }
+        self.commands
+            .send(Command_::Tune)
+            .map_err(|_| "the engine manager stopped".to_owned())
+    }
+
+    pub fn tune_stop(&self) {
+        let _ = self.commands.send(Command_::TuneStop);
     }
 
     pub fn log_tail(&self, lines: usize) -> Vec<String> {
@@ -686,6 +723,12 @@ impl Group {
         self.child.try_wait().ok().flatten()
     }
 
+    /// Asks the group to end (SIGTERM), without waiting.
+    pub(crate) fn signal_term(&self) {
+        #[cfg(unix)]
+        self.signal(libc::SIGTERM);
+    }
+
     fn signal(&self, _signal: i32) {
         #[cfg(unix)]
         unsafe {
@@ -732,6 +775,11 @@ enum Work {
     Staging {
         group: Group,
     },
+    /// Strata's calibration of the loaded model; the load is made again when it ends.
+    Tuning {
+        group: Group,
+        request: Box<LoadRequest>,
+    },
 }
 
 struct Manager {
@@ -746,6 +794,8 @@ struct Manager {
     installer: Option<(runtime::Backend, Receiver<Result<PathBuf, String>>)>,
     /// A load asked while the runtime was not ready yet.
     waiting: Option<LoadRequest>,
+    /// The engine variables of the tuning entry the next server start applies.
+    tune_env: serde_json::Map<String, Value>,
 }
 
 impl Manager {
@@ -763,6 +813,7 @@ impl Manager {
             work: Work::None,
             installer: None,
             waiting: None,
+            tune_env: serde_json::Map::new(),
         }
     }
 
@@ -857,6 +908,8 @@ impl Manager {
             match self.commands.recv_timeout(POLL) {
                 Ok(Command_::Load(request)) => self.load(*request),
                 Ok(Command_::Unload) => self.unload(),
+                Ok(Command_::Tune) => self.tune(),
+                Ok(Command_::TuneStop) => self.tune_stop(),
                 Ok(Command_::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     self.unload();
                     return;
@@ -908,12 +961,18 @@ impl Manager {
         self.waiting = None;
         match std::mem::replace(&mut self.work, Work::None) {
             Work::None => {}
-            Work::Packing { group, .. } | Work::Serving { group, .. } | Work::Staging { group } => {
+            Work::Packing { group, .. }
+            | Work::Serving { group, .. }
+            | Work::Staging { group }
+            | Work::Tuning { group, .. } => {
                 self.set_phase(Phase::Stopping, None);
                 group.stop(STOP_GRACE);
             }
         }
         self.update(|snapshot| {
+            snapshot.tunable = None;
+            snapshot.tuned = None;
+            snapshot.tuning = None;
             snapshot.request = None;
             snapshot.context = None;
             snapshot.port = None;
@@ -1353,6 +1412,34 @@ impl Manager {
         if stage_server {
             return self.serve_stage(runtime, request, args, port, "engine/strata");
         }
+        // A whole model takes this machine's calibration for it (the Tuning tab), when there is one.
+        if !model.range {
+            let target = tuning::Target {
+                model: request
+                    .model_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| request.model_label.clone()),
+                context: request.context,
+                gpus: request.backend_gpus().to_vec(),
+                vision: request.mmproj_path.is_some(),
+            };
+            let key = target.key();
+            let entry = tuning::lookup(&self.store, &key);
+            if let Some(entry) = &entry {
+                args = tuning::apply(&args, entry);
+                self.tune_env = tuning::env(entry);
+                self.append_log(&format!("[pom] tuning applied: {}", entry["settings"]));
+            } else {
+                self.append_log(
+                    "[pom] no tuning for this machine and model: Strata's defaults (Tuning tab)",
+                );
+            }
+            self.update(|snapshot| {
+                snapshot.tuned = entry.as_ref().map(|_| key.clone());
+                snapshot.tunable = Some((key, target));
+            });
+        }
         self.start_server(runtime, request, args, pack, port, None)
     }
 
@@ -1443,6 +1530,7 @@ impl Manager {
         if let Some(count) = request.link.as_ref().and_then(|link| link.max_inflight) {
             env.insert("STRATA_STAGE_INFLIGHT".into(), json!(count.to_string()));
         }
+        env.extend(std::mem::take(&mut self.tune_env));
         if !env.is_empty() {
             config["env"] = Value::Object(env);
         }
@@ -1623,9 +1711,164 @@ impl Manager {
         String::from_utf8_lossy(&text[start..]).contains(&format!("listening on 127.0.0.1:{port} "))
     }
 
+    /// Starts Strata's calibration with the loaded model's command line (its tuning flags taken out).
+    fn tune(&mut self) {
+        let (Some((key, target)), Some(request), Some(runtime)) = ({
+            let snapshot = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                snapshot.tunable.clone(),
+                snapshot.request.clone(),
+                snapshot.runtime.clone(),
+            )
+        }) else {
+            return;
+        };
+        if !matches!(self.work, Work::Serving { .. }) || request.backend() != runtime::Backend::Main
+        {
+            return;
+        }
+        let config_path = self.base.join("run/strata.json");
+        let mut config: Value = match std::fs::read(&config_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            Some(config) => config,
+            None => return self.append_log("[pom] calibrate: the engine config is missing"),
+        };
+        let args: Vec<String> = config["args"]
+            .as_array()
+            .map(|args| {
+                args.iter()
+                    .filter_map(|a| a.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        config["args"] = json!(tuning::strip(&args));
+        config["log"] = json!(self.base.join("run/tune-engine.log").display().to_string());
+        // the calibration runs the engine alone: one session, no server settings
+        if let Some(map) = config.as_object_mut() {
+            for key in ["parallel", "pom_settings", "api_key", "vision", "port"] {
+                map.remove(key);
+            }
+        }
+        for path in [tuning::PROGRESS, tuning::RESULT] {
+            let _ = std::fs::remove_file(self.base.join(path));
+        }
+        let written = write_private(
+            &self.base.join(tuning::CONFIG),
+            &serde_json::to_vec_pretty(&config).unwrap_or_default(),
+        )
+        .and_then(|_| std::fs::write(self.base.join(tuning::WRAPPER), tuning::WRAPPER_SOURCE));
+        if let Err(error) = written {
+            return self.append_log(&format!("[pom] calibrate: cannot write its files: {error}"));
+        }
+        let mut command = match self.python_command(&runtime) {
+            Ok(command) => command,
+            Err(error) => return self.append_log(&format!("[pom] calibrate: {error}")),
+        };
+        command
+            .arg(self.base.join(tuning::WRAPPER))
+            .arg(self.base.join(tuning::CONFIG))
+            .arg(self.base.join(tuning::PROGRESS))
+            .arg(self.base.join(tuning::RESULT));
+        // the cards come from the config's "gpu", as for the server (child_env)
+        // the engine leaves the GPU to the calibration
+        if let Work::Serving { group } = std::mem::replace(&mut self.work, Work::None) {
+            self.set_phase(Phase::Stopping, Some("stopping for the calibration".into()));
+            group.stop(STOP_GRACE);
+        }
+        self.append_log(&format!(
+            "[pom] calibrating {} on this machine",
+            request.model_label
+        ));
+        match Group::spawn(&mut command) {
+            Ok(mut group) => {
+                group.forward_output(&self.base.join("run/strata-server.log"));
+                self.update(|snapshot| {
+                    snapshot.port = None;
+                    snapshot.tuning = Some((key, target));
+                });
+                self.set_phase(
+                    Phase::Loading,
+                    Some("calibrating the engine for this machine".into()),
+                );
+                self.work = Work::Tuning {
+                    group,
+                    request: Box::new(request),
+                };
+            }
+            Err(error) => {
+                self.append_log(&format!("[pom] calibrate did not start: {error}"));
+                self.load(request);
+            }
+        }
+    }
+
+    fn tune_stop(&mut self) {
+        if let Work::Tuning { group, .. } = &mut self.work {
+            group.signal_term();
+        }
+    }
+
+    /// The calibration ended: its result is saved (when it measured) and the model is loaded again.
+    fn tune_finished(&mut self) {
+        let Work::Tuning { request, .. } = std::mem::replace(&mut self.work, Work::None) else {
+            return;
+        };
+        let result: Value = std::fs::read(self.base.join(tuning::RESULT))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| json!({"ok": false, "error": "the calibration stopped without a result; see the log"}));
+        let target = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|snapshot| snapshot.tuning.clone());
+        let mut last = result.clone();
+        if let (true, Some((key, target))) = (result["ok"].as_bool().unwrap_or(false), &target) {
+            let settings = result["settings"].as_object().cloned().unwrap_or_default();
+            let env = result["env"].as_object().cloned().unwrap_or_default();
+            match tuning::save(
+                &self.store,
+                key,
+                Some(target),
+                settings,
+                env,
+                "calibrated",
+                Some(json!({"report": result["report"], "seconds": result["seconds"]})),
+            ) {
+                Ok(()) => {
+                    self.append_log(&format!("[pom] calibration saved: {}", result["settings"]))
+                }
+                Err(error) => {
+                    self.append_log(&format!("[pom] calibration not saved: {error}"));
+                    last = json!({"ok": false, "error": error});
+                }
+            }
+        } else {
+            self.append_log(&format!(
+                "[pom] calibration ended without a result: {}",
+                result["error"].as_str().unwrap_or("unknown")
+            ));
+        }
+        self.update(|snapshot| {
+            snapshot.tuning = None;
+            snapshot.tune_last = Some(last);
+        });
+        self.load(*request);
+    }
+
     fn poll_work(&mut self) {
         match &mut self.work {
             Work::None => {}
+            Work::Tuning { group, .. } => {
+                if group.exited().is_some() {
+                    self.tune_finished();
+                }
+            }
             Work::Staging { group } => {
                 if let Some(status) = group.exited() {
                     self.work = Work::None;
@@ -2086,6 +2329,10 @@ mod tests {
             in_flight: 0,
             since: Instant::now(),
             log: PathBuf::from("/dev/null"),
+            tunable: None,
+            tuned: None,
+            tuning: None,
+            tune_last: None,
         };
         assert_eq!(snapshot.upstream_json()["status"], "starting");
         snapshot.phase = Phase::Ready;

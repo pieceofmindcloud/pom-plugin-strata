@@ -18,6 +18,7 @@ pub mod gguf;
 pub mod proxy;
 pub mod runtime;
 pub mod settings;
+pub mod tuning;
 
 use app::{App, Gateway};
 use engine::{Engine, LoadRequest};
@@ -143,8 +144,29 @@ fn encode_base64(bytes: &[u8]) -> String {
     output
 }
 
+/// The tuning changes are the machine operator's. POM sends the node's own profile, so an
+/// admin node or a worker node (which operates its own models) may change them; a visitor or a
+/// person signed in through a provider (`user`) may not.
+fn admin(request: &Value) -> Result<(), String> {
+    match request["profile"].as_str() {
+        Some("admin" | "worker") => Ok(()),
+        _ => Err("only the machine's operator changes the tuning".into()),
+    }
+}
+
 fn engine(state: &PluginState) -> Result<&Engine, String> {
     state.engine.as_deref().map_err(Clone::clone)
+}
+
+fn is_rpc(request: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(request)
+        .ok()
+        .and_then(|request| {
+            request["operation"]
+                .as_str()
+                .map(|op| op.starts_with("rpc."))
+        })
+        .unwrap_or(false)
 }
 
 fn query_inner(state: &PluginState, request: &[u8]) -> Result<Value, String> {
@@ -261,6 +283,81 @@ fn query_inner(state: &PluginState, request: &[u8]) -> Result<Value, String> {
             let lines = request["params"]["lines"].as_u64().unwrap_or(500).clamp(1, 2000) as usize;
             Ok(json!({"lines": engine(state)?.log_tail(lines)}))
         }
+        // The Tuning tab: this machine's calibrations, the loaded model's, a running calibration.
+        "rpc.tuning.status" => {
+            let engine = engine(state)?;
+            let snapshot = engine.snapshot();
+            let base = engine::plugin_directory()?;
+            let progress = snapshot.tuning.as_ref().and_then(|_| {
+                std::fs::read(base.join(tuning::PROGRESS))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            });
+            let entries: Vec<Value> = tuning::entries(&base)
+                .into_iter()
+                .map(|(key, mut entry)| {
+                    entry["key"] = json!(key);
+                    entry
+                })
+                .collect();
+            Ok(json!({
+                "properties": tuning::properties_json(),
+                "entries": entries,
+                "current": snapshot.tunable.as_ref().map(|(key, target)| json!({
+                    "key": key,
+                    "model": target.model,
+                    "context": target.context,
+                    "gpus": target.gpus,
+                    "vision": target.vision,
+                    "tuned": snapshot.tuned.as_deref() == Some(key.as_str()),
+                    "ready": snapshot.phase == engine::Phase::Ready,
+                })),
+                "running": snapshot.tuning.as_ref().map(|(key, target)| json!({
+                    "key": key,
+                    "model": target.model,
+                    "progress": progress,
+                })),
+                "last": snapshot.tune_last,
+                "state": snapshot.phase.as_str(),
+            }))
+        }
+        "rpc.tuning.start" => {
+            admin(&request)?;
+            engine(state)?.tune()?;
+            Ok(json!({"status": "accepted"}))
+        }
+        "rpc.tuning.stop" => {
+            admin(&request)?;
+            engine(state)?.tune_stop();
+            Ok(json!({"status": "accepted"}))
+        }
+        // An edit takes effect on the next load of that model.
+        "rpc.tuning.save" => {
+            admin(&request)?;
+            let key = request["params"]["key"].as_str().ok_or("key is missing")?;
+            let settings = request["params"]["settings"]
+                .as_object()
+                .cloned()
+                .ok_or("settings are missing")?;
+            let base = engine::plugin_directory()?;
+            let env = tuning::lookup(&base, key)
+                .map(|entry| tuning::env(&entry))
+                .unwrap_or_default();
+            // a key with no entry yet: the loaded model's
+            let target = engine(state)?
+                .snapshot()
+                .tunable
+                .filter(|(current, _)| current == key)
+                .map(|(_, target)| target);
+            tuning::save(&base, key, target.as_ref(), settings, env, "manual", None)?;
+            Ok(json!({"status": "saved"}))
+        }
+        "rpc.tuning.delete" => {
+            admin(&request)?;
+            let key = request["params"]["key"].as_str().ok_or("key is missing")?;
+            tuning::remove(&engine::plugin_directory()?, key)?;
+            Ok(json!({"status": "deleted"}))
+        }
         "ui.manifest" => ui_manifest(),
         "ui.asset" => {
             let path = request["path"].as_str().ok_or("asset path is missing")?;
@@ -345,8 +442,14 @@ unsafe extern "C" fn query(handle: PluginHandle, request: ByteSlice) -> ByteBuff
         if handle.is_null() {
             return Err("plugin handle is null".to_owned());
         }
-        query_inner(&*handle.cast::<PluginState>(), input_bytes(request)?)
-            .and_then(|value| serde_json::to_vec(&value).map_err(|error| error.to_string()))
+        let request = input_bytes(request)?;
+        let answer = match query_inner(&*handle.cast::<PluginState>(), request) {
+            // A screen's own operation answers its refusal as JSON, so the screen can show why;
+            // an empty answer only tells POM the plugin failed.
+            Err(error) if is_rpc(request) => Ok(json!({ "error": error })),
+            other => other,
+        };
+        answer.and_then(|value| serde_json::to_vec(&value).map_err(|error| error.to_string()))
     }));
     match result {
         Ok(Ok(bytes)) => buffer_from_bytes(bytes),

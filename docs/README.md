@@ -152,3 +152,9 @@ workspace.
   development build only the architectures of `CUDA_ARCHITECTURES` /
   `HIP_ARCHITECTURES` (default sm_86 and sm_120, and gfx1101).
 - Images are not sent to Strata.
+
+## Tuning for this machine
+
+The Strata screen's **Tuning** tab calibrates the loaded model on this machine: Strata measures the settings that depend on the PC (the PCIe share of missed experts, the CPU expert threads, how the VRAM expert cache follows the conversation and the draft confidence) and keeps a value only when it beats the default by more than 3%. The model is out of service while it runs (15 to 40 minutes, the engine restarts several times) and loads again with the result.
+
+A calibration is kept per machine, cards, model, context and images setting, on this machine only; the deployment carries nothing. When a whole Qwen3.8-Flash-Next model loads with a matching entry, its values go on the engine's command line; with none, Strata's defaults apply. Each value can also be edited by hand in the tab (empty means the default); an edit takes effect on the next load. Another model, context or set of cards needs its own calibration.

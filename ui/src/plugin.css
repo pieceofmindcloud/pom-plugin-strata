@@ -230,3 +230,62 @@
 .pb-frame[hidden] {
   display: none;
 }
+
+/* Tuning tab */
+.pb-tune-grid {
+  display: grid;
+  gap: 14px 20px;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+.pb-tune-field {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+}
+
+.pb-tune-label {
+  color: rgb(var(--fg));
+  font-size: .85rem;
+  font-weight: 600;
+}
+
+.pb-tune-flag {
+  color: rgb(var(--faint));
+  font-weight: 400;
+}
+
+.pb-tune-input {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 220px;
+  padding: 6px 10px;
+  border: 1px solid rgb(var(--line));
+  border-radius: 8px;
+  background: rgb(var(--surface));
+  color: rgb(var(--fg));
+  font: inherit;
+}
+
+.pb-tune-input:focus-visible {
+  outline: 2px solid rgb(var(--sky));
+  outline-offset: 1px;
+}
+
+.pb-tune-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.pb-tune-lines {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid rgb(var(--line));
+  border-radius: 8px;
+  color: rgb(var(--muted));
+  white-space: pre-wrap;
+}

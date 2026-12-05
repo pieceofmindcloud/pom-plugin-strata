@@ -2,6 +2,7 @@ import { useState } from "react";
 import { usePluginI18n } from "../host/runtime";
 import { useScreenReady } from "../host/ready";
 import { StatusView, useStatus } from "./Status";
+import { TuningView } from "./Tuning";
 
 declare const __POM_PLUGIN_CODE__: string;
 
@@ -9,14 +10,14 @@ declare const __POM_PLUGIN_CODE__: string;
  * the plugin through the POM plugin proxy. */
 const APP = `/api/ui/plugins/${encodeURIComponent(__POM_PLUGIN_CODE__)}/proxy/`;
 
-type Tab = "app" | "strata" | "status";
+type Tab = "app" | "strata" | "status" | "tuning";
 const STORAGE_KEY = "pom-strata.tab";
-const ICONS: Record<Tab, string> = { app: "✦", strata: "◆", status: "≡" };
+const ICONS: Record<Tab, string> = { app: "✦", strata: "◆", status: "≡", tuning: "⚙" };
 
 function savedTab(): Tab | null {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    return saved === "app" || saved === "strata" || saved === "status" ? saved : null;
+    return saved === "app" || saved === "strata" || saved === "status" || saved === "tuning" ? saved : null;
   } catch {
     return null;
   }
@@ -47,7 +48,7 @@ export function StrataApp() {
   // stage of a split model has only the engine. The app needs no local engine.
   const serving = status?.state === "ready" && !status.earlierStage;
   const appReady = status?.app?.state === "ready";
-  const tabs: Tab[] = [...(appReady ? (["app"] as Tab[]) : []), ...(serving ? (["strata"] as Tab[]) : []), "status"];
+  const tabs: Tab[] = [...(appReady ? (["app"] as Tab[]) : []), ...(serving ? (["strata"] as Tab[]) : []), "status", "tuning"];
   const tab: Tab = chosen && tabs.includes(chosen) ? chosen : tabs[0];
   if (tabs.length === 1) {
     return (
@@ -79,6 +80,11 @@ export function StrataApp() {
         {/* The app stays mounted while the model is served: switching tabs keeps its page and its chat. */}
         {appReady && <iframe className="pb-frame" title={t("appTitle")} src={`${APP}app/`} hidden={tab !== "app"} />}
         {serving && <iframe className="pb-frame" title={t("monitorTitle")} src={APP} hidden={tab !== "strata"} />}
+        {tab === "tuning" && (
+          <div className="pb-scroll">
+            <TuningView />
+          </div>
+        )}
         {tab === "status" && (
           <div className="pb-scroll">
             <StatusView status={status} failed={failed} />
