@@ -86,8 +86,8 @@ fi
 work="$root/build/runtime-src"
 ((hip == 0)) || work="$root/build/runtime-hip-src"
 if ((worktree)); then
-  [[ -n "$strata_source" && -f "$strata_source/third_party/llama.cpp/ggml/CMakeLists.txt" ]] \
-    || { echo 'build-runtime: --worktree needs STRATA_SOURCE_DIR with third_party/llama.cpp' >&2; exit 2; }
+  [[ -n "$strata_source" && -f "$strata_source/engine/CMakeLists.txt" ]] \
+    || { echo 'build-runtime: --worktree needs STRATA_SOURCE_DIR, a Strata checkout with engine/' >&2; exit 2; }
   ((archive == 0)) || { echo 'build-runtime: --worktree builds are not releases (no --archive)' >&2; exit 2; }
   work="$strata_source"
   STRATA_COMMIT="$(git -C "$strata_source" rev-parse HEAD)-dirty"
@@ -111,19 +111,9 @@ else
   rm -rf "$work/.clone"
 fi
 
-# llama.cpp at the commit Strata pins: a local copy of exactly that commit, or
-# GitHub's archive of it.
-llama="$work/third_party/llama.cpp"
-local_llama="${strata_source:+$strata_source/third_party/llama.cpp}"
-if [[ -n "$local_llama" && -f "$local_llama/ggml/CMakeLists.txt" ]] \
-    && grep -q "$LLAMA_CPP_COMMIT" <(git -C "$strata_source" show "$STRATA_COMMIT:setup.py"); then
-  mkdir -p "$llama"
-  cp -a "$local_llama/." "$llama/"
-else
-  curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_COMMIT}.tar.gz" \
-    | tar -xz -C "$work/third_party"
-  mv "$work/third_party/llama.cpp-${LLAMA_CPP_COMMIT}" "$llama"
-fi
+# The engine vendors its own ggml and gguf-py (engine/third_party): no llama.cpp checkout is needed.
+[[ -f "$work/engine/CMakeLists.txt" ]] \
+  || { echo "build-runtime: Strata $STRATA_COMMIT has no engine/ (an older layout this plugin no longer builds)" >&2; exit 2; }
 
 fi
 

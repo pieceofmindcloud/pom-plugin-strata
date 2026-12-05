@@ -14,13 +14,24 @@ fit in VRAM and the rest on the CPU, two drafts per step from the file's MTP
 block. One file on one card: no layer slices, no split files, no prefill/decode
 split.
 
+It also runs **Qwen4-35B-A3B** (GGUF architecture `qwen4exp`, Unsloth's two
+files: the second holds the PLE table) on the engine compiled for its shape,
+and **Inkling-2-Mini** (GGUF architecture `inkling2_loop`, one file) on its own
+engine. Both run as a whole model on one machine. The first load of Qwen4-35B-A3B
+writes its 40-layer trunk view and pack in the plugin directory (about as large
+as the first file, a few minutes); Inkling-2-Mini only needs its tokenizer.
+Qwen4-35B-A3B drafts by lookup; when Strata's Loop adapter
+(`Qwen4-35B-A3B-Loop.safetensors`) lies beside the model it is used, unless the
+deployment's **Qwen4 Loop adapter** setting is off. Inkling-2-Mini runs without
+its DFlash 2 drafter and without images.
+
 ## How a deployment uses it
 
 1. Install the plugin on every machine that should be able to run Strata. The
    machine then shows the **Strata** inference service on the dashboard.
 2. Open **Deploy**, choose the model, and in **Inference service** pick
-   **Strata**. Only `qwen4exp` and `qwen35moe` models and only machines with
-   this plugin are offered. The deployment is a whole model on one machine, or the two layer
+   **Strata**. Only `qwen4exp`, `qwen35moe` and `inkling2_loop` models and only
+   machines with this plugin are offered. The deployment is a whole model on one machine, or the two layer
    slices of a model on two machines (see "A model split across two
    machines").
 3. The settings of the deployment apply: the context size, the GPUs of the
@@ -112,7 +123,7 @@ that session, restores it and reads only the rest, then writes the answer.
 
 ## Strata's app (agent)
 
-The plugin screen's **Agent** tab is Strata's own app (`apps/host` of the
+The plugin screen's **Agent** tab is Strata's own app (`app/host` of the
 Strata source): chats, tasks, workspaces, skills, file previews and the
 DeepSeek Harness agent, which reads and writes files and runs commands in the
 workspace.
@@ -154,6 +165,14 @@ workspace.
 - Images are not sent to Strata.
 
 ## Tuning for this machine
+
+Besides Strata's own settings, the deployment's engine card offers these engine options:
+
+- **Experts in RAM (GB)** and **Experts from the SSD**: how much RAM holds the experts that do not fit the cards, and reading the rest from the SSD, so a machine with little RAM still runs the model (slower).
+- **Parked conversations on disk (MiB)** and **Keep parked conversations across restarts**: the conversations the RAM cannot keep go to disk instead of being dropped, and can survive an engine restart (Qwen engines).
+- **Deterministic answers**: the same prompt and settings give the same answer (Qwen engines).
+- **Qwen4 Loop adapter**: off keeps Qwen4-35B-A3B from using the Loop file beside it.
+- **Inkling slot cache (MiB)** and **Inkling conversation cache (GB)**: Inkling-2-Mini's caches for conversations its slots would overwrite.
 
 The Strata screen's **Tuning** tab calibrates the loaded model on this machine: Strata measures the settings that depend on the PC (the PCIe share of missed experts, the CPU expert threads, how the VRAM expert cache follows the conversation and the draft confidence) and keeps a value only when it beats the default by more than 3%. The model is out of service while it runs (15 to 40 minutes, the engine restarts several times) and loads again with the result.
 

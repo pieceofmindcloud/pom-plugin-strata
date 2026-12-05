@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs inside docker/runtime.Dockerfile. Inputs: /src (the Strata source at the
-# locked commit, with third_party/llama.cpp), /plugin (this repository, read
+# locked commit: engine/ and terminal/), /plugin (this repository, read
 # only). Output: /out/runtime, the directory the plugin runs Strata from.
 set -euo pipefail
 
 archs="${CUDA_ARCHITECTURES:?CUDA_ARCHITECTURES is required}"
 jobs="${BUILD_JOBS:-$(nproc)}"
-build=/work/build
+build=/work/build-engine   # the engine/ layout: a cache of its own (the old /work/build was configured from the source root)
 out=/out/runtime
 
 # ccache, kept in the mounted work cache (CI restores it between runs): a rebuild compiles only what changed.
@@ -31,44 +31,50 @@ if [[ -n "${ENGINE_KEY:-}" && -f "$engine_cache/ENGINE.key" && "$(cat "$engine_c
   cp -a "$engine_cache/engine/." "$out.tmp/engine/"
 else
   echo "== engine: CUDA $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p'), archs $archs"
-  cmake -G Ninja "${launcher[@]}" -S /src -B "$build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DSTRATA_ENABLE_CUDA=ON \
-    -DSTRATA_BUILD_TESTS=OFF \
-    -DSTRATA_PORTABLE=ON \
-    -DSTRATA_Q6K_EXPERTS=ON \
-    -DSTRATA_MMQ_KQUANTS=ON \
-    -DSTRATA_BUILD_DSV41=ON \
-    -DCMAKE_CUDA_ARCHITECTURES="$archs" \
-    -DCMAKE_CUDA_RUNTIME_LIBRARY=Static \
-    -DCMAKE_PROJECT_INCLUDE=/plugin/cmake/pom-static-cuda.cmake
-  # Strata's current engine vendors its own ggml with the trellis kernels. The separately
-  # pinned llama.cpp checkout below is only for the CPU vision encoder and gguf-py.
-  cmake --build "$build" --target strata strata-dsv41 -j "$jobs"
+  common=(-DCMAKE_BUILD_TYPE=Release
+    -DSTRATA_ENABLE_CUDA=ON
+    -DSTRATA_BUILD_TESTS=OFF
+    -DSTRATA_PORTABLE=ON
+    -DSTRATA_Q6K_EXPERTS=ON
+    -DCMAKE_CUDA_ARCHITECTURES="$archs"
+    -DCMAKE_CUDA_RUNTIME_LIBRARY=Static
+    -DCMAKE_PROJECT_INCLUDE=/plugin/cmake/pom-static-cuda.cmake)
+  # The default geometry: Qwen3.8-Flash-Next (and Qwen3.6-35B-A3B, which the same program runs), and
+  # strata-inkling, Inkling-2-Mini's own program.
+  cmake -G Ninja "${launcher[@]}" -S /src/engine -B "$build" "${common[@]}" -DSTRATA_BUILD_INKLING=ON
+  cmake --build "$build" --target strata strata-inkling -j "$jobs"
   install -m 0755 "$build/strata" "$out.tmp/engine/strata"
-  install -m 0755 "$build/strata-dsv41" "$out.tmp/engine/strata-dsv41"
+  inkling="$(find "$build" -type f -name strata-inkling -perm -u+x | head -n 1)"
+  [[ -n "$inkling" ]] || { echo "strata-inkling was not built" >&2; exit 1; }
+  install -m 0755 "$inkling" "$out.tmp/engine/strata-inkling"
+  # Qwen4-35B-A3B: the same program compiled for the q4_lite shape (Strata names it strata-q4-lite).
+  cmake -G Ninja "${launcher[@]}" -S /src/engine -B "$build-q4lite" "${common[@]}" \
+    -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_INKLING=OFF
+  cmake --build "$build-q4lite" --target strata -j "$jobs"
+  install -m 0755 "$build-q4lite/strata" "$out.tmp/engine/strata-q4-lite"
 
+  engines=("$out.tmp/engine/strata" "$out.tmp/engine/strata-inkling" "$out.tmp/engine/strata-q4-lite")
   # The engine may need the driver and the C/C++ runtime, and nothing of CUDA:
   # a POM node image has no CUDA shared library to give it.
-  if ldd "$out.tmp/engine/strata" "$out.tmp/engine/strata-dsv41" | grep -E 'libcu(dart|blas|blasLt)' ; then
+  if ldd "${engines[@]}" | grep -E 'libcu(dart|blas|blasLt)' ; then
     echo "the engine links a CUDA shared library; it must use the static ones" >&2
     exit 1
   fi
-  if ldd "$out.tmp/engine/strata" "$out.tmp/engine/strata-dsv41" | grep 'not found' | grep -v 'libcuda.so.1' ; then
+  if ldd "${engines[@]}" | grep 'not found' | grep -v 'libcuda.so.1' ; then
     echo "the engine has unresolved libraries" >&2
     exit 1
   fi
 
-  # The vision encoder (llama.cpp's mtmd at the engine's pinned commit) runs on the CPU: the plugin reads images there,
-  # so the model keeps the whole card (engine.rs, the config's vision section). Portable: AVX2 baseline, no OpenMP.
+  # The vision encoder (Strata's own tower) runs on the CPU: the plugin reads images there, so the model keeps the
+  # whole card (engine.rs, the config's vision section). Portable: AVX2 baseline, no OpenMP.
   echo "== vision encoder"
-  cmake -G Ninja "${launcher[@]}" -S /src/tools/vision -B /work/build-vision \
+  cmake -G Ninja "${launcher[@]}" -S /src/terminal/tools/vision -B /work/build-vision-own \
     -DCMAKE_BUILD_TYPE=Release \
-    -DLLAMA_DIR=/src/third_party/llama.cpp \
     -DSTRATA_PORTABLE=ON \
     -DSTRATA_VISION_CUDA=OFF
-  cmake --build /work/build-vision --target strata-vision -j "$jobs"
-  install -m 0755 /work/build-vision/bin/strata-vision "$out.tmp/engine/strata-vision"
+  cmake --build /work/build-vision-own --target strata-vision -j "$jobs"
+  vision="$(find /work/build-vision-own -type f -name strata-vision -perm -u+x | head -n 1)"
+  install -m 0755 "$vision" "$out.tmp/engine/strata-vision"
   if ldd "$out.tmp/engine/strata-vision" | grep 'not found' ; then
     echo "the vision encoder has unresolved libraries" >&2
     exit 1
@@ -81,18 +87,19 @@ else
 fi
 
 echo "== server and tools"
-cp -a /src/serve /src/tools /src/data /src/LICENSE "$out.tmp/strata/"
-# the packages the server imports from the source root (strata_control, strata_cli), where the source has them
-for pkg in strata_control strata_cli; do [[ ! -d /src/$pkg ]] || cp -a /src/$pkg "$out.tmp/strata/"; done
-mkdir -p "$out.tmp/strata/third_party/llama.cpp"
-cp -a /src/third_party/llama.cpp/gguf-py "$out.tmp/strata/third_party/llama.cpp/"
+# Strata's terminal (serve, tools, data and the packages the server imports) is the runtime's strata/ folder;
+# the tools find the vendored gguf-py in strata/third_party (tools/_paths.py).
+cp -a /src/terminal/serve /src/terminal/tools /src/terminal/data /src/LICENSE "$out.tmp/strata/"
+for pkg in strata_control strata_cli; do [[ ! -d /src/terminal/$pkg ]] || cp -a /src/terminal/$pkg "$out.tmp/strata/"; done
+mkdir -p "$out.tmp/strata/third_party"
+cp -a /src/engine/third_party/strata-gguf-py "$out.tmp/strata/third_party/"
 find "$out.tmp/strata" -name '__pycache__' -prune -exec rm -rf {} +
 find "$out.tmp/strata/serve" "$out.tmp/strata/strata_control" "$out.tmp/strata/strata_cli" -name 'test_*.py' -delete 2>/dev/null || true
 install -m 0644 /plugin/runtime/pom_strata_server.py "$out.tmp/pom_strata_server.py"
 install -m 0644 /plugin/runtime/pom_sessions.py "$out.tmp/pom_sessions.py"
 
 echo "== python packages (for $(python3 --version))"
-grep -vE '^\s*(#|$)|^(cmake|ninja)==' /src/requirements.txt > /work/requirements.txt
+grep -vE '^\s*(#|$)|^(cmake|ninja)==' /src/terminal/requirements.txt > /work/requirements.txt
 python3 -m pip install --quiet --no-cache-dir --break-system-packages \
   --only-binary=:all: --target "$out.tmp/pylib" -r /work/requirements.txt
 

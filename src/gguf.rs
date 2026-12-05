@@ -16,17 +16,24 @@ pub const STRATA_ARCHITECTURE: &str = "qwen4exp";
 /// Qwen3.6-35B-A3B: Strata's engine runs it on a path of its own, from the
 /// GGUF as it is (no pack), with the file's own MTP block.
 pub const QWEN36_ARCHITECTURE: &str = "qwen35moe";
-/// DeepSeek-V4.1-Flash: an engine of its own (`engine/strata-dsv41`) and a pack
-/// of its own (`tools/dsv41/pack_gguf.py`), from the GGUF's shards.
-pub const DEEPSEEK41_ARCHITECTURE: &str = "deepseek41";
-/// Every architecture this plugin offers to run.
+/// Inkling-2-Mini: its own engine program (`engine/strata-inkling`), from the GGUF as it is.
+pub const INKLING_ARCHITECTURE: &str = "inkling2_loop";
+/// Qwen4-35B-A3B. Its GGUF says `qwen4exp`, as Flash-Next's does, but it is the q4_lite shape (256 experts, the
+/// `qwen4` pre-tokenizer, 40 blocks and an MTP block), which runs on its own compile of the engine
+/// (`engine/strata-q4-lite`). This is the name Strata's server gives the family (`serve/qwen4_kind.py`); the
+/// plugin sets it on the [`Model`] it inspects.
+pub const QWEN4_LITE_ARCHITECTURE: &str = "qwen4exp_q4_lite";
+/// Every architecture (`general.architecture`) this plugin offers to run.
 pub const ARCHITECTURES: [&str; 3] = [
     STRATA_ARCHITECTURE,
     QWEN36_ARCHITECTURE,
-    DEEPSEEK41_ARCHITECTURE,
+    INKLING_ARCHITECTURE,
 ];
-/// The architectures this plugin also runs as POM slices across machines.
-pub const STAGE_ARCHITECTURES: [&str; 2] = [STRATA_ARCHITECTURE, DEEPSEEK41_ARCHITECTURE];
+/// The architectures this plugin also runs as POM slices across machines (Flash-Next only: a Qwen4-35B-A3B
+/// slice is refused by [`inspect`]).
+pub const STAGE_ARCHITECTURES: [&str; 1] = [STRATA_ARCHITECTURE];
+/// Qwen4-35B-A3B's expert count; Flash-Next has 512.
+const QWEN4_LITE_EXPERTS: u64 = 256;
 /// The n-gram (per-layer embedding) table Strata reads from its own shard.
 pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
@@ -42,6 +49,10 @@ pub struct Header {
     pub pom_end_layer: Option<u64>,
     /// Set on a POM slice: the original model's layer count.
     pub pom_original_block_count: Option<u64>,
+    /// `<arch>.expert_count`.
+    pub expert_count: Option<u64>,
+    /// `tokenizer.ggml.pre`.
+    pub tokenizer_pre: Option<String>,
     pub tensors: Vec<String>,
 }
 
@@ -161,6 +172,7 @@ pub fn read_header(path: &Path) -> std::io::Result<Header> {
     }
     let mut header = Header::default();
     let mut block_counts = Vec::new();
+    let mut expert_counts = Vec::new();
     for _ in 0..kv_count {
         let key = read_string(&mut reader)?;
         let kind = read_u32(&mut reader)?;
@@ -174,13 +186,21 @@ pub fn read_header(path: &Path) -> std::io::Result<Header> {
             ("pom.original_block_count", Value::Integer(number)) => {
                 header.pom_original_block_count = Some(number)
             }
+            ("tokenizer.ggml.pre", Value::Text(text)) => header.tokenizer_pre = Some(text),
             (key, Value::Integer(number)) if key.ends_with(".block_count") => {
                 block_counts.push((key.trim_end_matches(".block_count").to_owned(), number))
+            }
+            (key, Value::Integer(number)) if key.ends_with(".expert_count") => {
+                expert_counts.push((key.trim_end_matches(".expert_count").to_owned(), number))
             }
             _ => {}
         }
     }
     header.block_count = block_counts
+        .iter()
+        .find(|(arch, _)| Some(arch.as_str()) == header.architecture.as_deref())
+        .map(|(_, count)| *count);
+    header.expert_count = expert_counts
         .iter()
         .find(|(arch, _)| Some(arch.as_str()) == header.architecture.as_deref())
         .map(|(_, count)| *count);
@@ -236,51 +256,11 @@ pub fn shards_of(first: &Path) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-/// Some DeepSeek sets declare six split files, but keep the sixth (the Engram
-/// table) as a separately named file beside the quant folder. Only accept it
-/// when all five model parts and the table itself are present. Other missing
-/// model parts remain an error.
-fn deepseek_external_engram(first: &Path, header: &Header) -> Option<(Vec<PathBuf>, PathBuf)> {
-    if header.architecture.as_deref() != Some(DEEPSEEK41_ARCHITECTURE) {
-        return None;
-    }
-    let (stem, index, count) = split_name(first)?;
-    if index != 1 || count < 2 || header.split_count != Some(u64::from(count)) {
-        return None;
-    }
-    let directory = first.parent()?;
-    let width = first
-        .file_name()?
-        .to_str()?
-        .rsplit_once("-of-")?
-        .1
-        .trim_end_matches(".gguf")
-        .len();
-    let shards: Vec<_> = (1..count)
-        .map(|part| directory.join(format!("{stem}-{part:0width$}-of-{count:0width$}.gguf")))
-        .collect();
-    if shards.iter().any(|path| !path.is_file()) {
-        return None;
-    }
-    for folder in [Some(directory), directory.parent()].into_iter().flatten() {
-        let table = folder.join("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf");
-        if let Ok(table_header) = read_header(&table) {
-            let named_engram = matches!(
-                table_header.architecture.as_deref(),
-                Some("deepseek41-engram" | "engram")
-            ) && table_header.tensors.iter().any(|name| name == PLE_TENSOR);
-            // Converted ISTA-DAS Engram files have no architecture: identify
-            // the last shard by its split metadata and only tensor instead.
-            let converted_engram = table_header.architecture.is_none()
-                && table_header.split_count == Some(u64::from(count))
-                && table_header.split_no == Some(u64::from(count - 1))
-                && table_header.tensors == [PLE_TENSOR];
-            if named_engram || converted_engram {
-                return Some((shards, table));
-            }
-        }
-    }
-    None
+/// A `qwen4exp` header that is Qwen4-35B-A3B's (the q4_lite shape) rather than Flash-Next's.
+pub fn is_qwen4_lite(header: &Header) -> bool {
+    header.architecture.as_deref() == Some(STRATA_ARCHITECTURE)
+        && (header.expert_count == Some(QWEN4_LITE_EXPERTS)
+            || header.tokenizer_pre.as_deref() == Some("qwen4"))
 }
 
 /// The layers a POM slice holds of the whole model, which Strata runs as one
@@ -306,7 +286,7 @@ impl Stage {
 /// What the plugin knows about a model before Strata reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
-    /// One of [`ARCHITECTURES`].
+    /// One of [`ARCHITECTURES`], or [`QWEN4_LITE_ARCHITECTURE`].
     pub architecture: String,
     pub shards: Vec<PathBuf>,
     /// The shard that holds the n-gram table, when there is one.
@@ -324,21 +304,16 @@ pub struct Model {
 /// finds its shards.
 pub fn inspect(first: &Path) -> Result<Model, String> {
     let header = read_header(first).map_err(|error| format!("{}: {error}", first.display()))?;
-    let (shards, external_engram) = match shards_of(first) {
-        Ok(shards) => (shards, None),
-        Err(error) => match deepseek_external_engram(first, &header) {
-            Some((shards, table)) => (shards, Some(table)),
-            None => return Err(error),
-        },
-    };
+    let shards = shards_of(first)?;
     let architecture = match header.architecture.as_deref() {
+        Some(_) if is_qwen4_lite(&header) => QWEN4_LITE_ARCHITECTURE.to_owned(),
         Some(arch) if ARCHITECTURES.contains(&arch) => arch.to_owned(),
         Some(other) => {
             return Err(format!(
-            "Strata runs the {STRATA_ARCHITECTURE} (Qwen3.8-Flash-Next), {QWEN36_ARCHITECTURE} \
-                 (Qwen3.6-35B-A3B) and {DEEPSEEK41_ARCHITECTURE} (DeepSeek-V4.1-Flash) architectures; \
-                 this model is {other}"
-        ))
+                "Strata runs the {STRATA_ARCHITECTURE} (Qwen3.8-Flash-Next and Qwen4-35B-A3B), \
+                 {QWEN36_ARCHITECTURE} (Qwen3.6-35B-A3B) and {INKLING_ARCHITECTURE} (Inkling-2-Mini) \
+                 architectures; this model is {other}"
+            ))
         }
         None => return Err("the model declares no architecture".into()),
     };
@@ -365,11 +340,27 @@ pub fn inspect(first: &Path) -> Result<Model, String> {
             return Err("Strata runs Qwen3.6-35B-A3B from a single GGUF file".into());
         }
     }
+    if architecture == QWEN4_LITE_ARCHITECTURE && stage.is_some() {
+        return Err(
+            "Strata runs Qwen4-35B-A3B on one machine: deploy the whole model, not a slice".into(),
+        );
+    }
+    if architecture == INKLING_ARCHITECTURE {
+        if stage.is_some() {
+            return Err(
+                "Strata runs Inkling-2-Mini on one machine: deploy the whole model, not a slice"
+                    .into(),
+            );
+        }
+        if shards.len() > 1 {
+            return Err("Strata runs Inkling-2-Mini from a single GGUF file".into());
+        }
+    }
     let layers = stage
         .map(|stage| stage.total)
         .or(header.block_count)
         .ok_or("the model declares no layer count")?;
-    let mut ple_shard = external_engram;
+    let mut ple_shard = None;
     for shard in &shards {
         let tensors = if shard == first {
             header.tensors.clone()
@@ -488,80 +479,66 @@ mod tests {
     }
 
     #[test]
-    fn deepseek41_runs_from_its_shards_or_as_a_stage() {
-        let dir = temp_dir("deepseek41");
-        let whole = dir.join("ds41-00001-of-00002.gguf");
+    fn qwen4_35b_is_told_from_flash_next_and_runs_whole() {
+        let dir = temp_dir("qwen4");
+        let first = dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
         write_model(
-            &whole,
-            "deepseek41",
-            &[("split.count", 2)],
-            &["blk.0.attn_q.weight"],
+            &first,
+            "qwen4exp",
+            &[("split.count", 2), ("qwen4exp.expert_count", 256)],
+            &["blk.0.attn_qkv_gate.weight"],
         );
         write_model(
-            &dir.join("ds41-00002-of-00002.gguf"),
-            "deepseek41",
+            &dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"),
+            "qwen4exp",
             &[],
             &[PLE_TENSOR],
         );
-        let model = inspect(&whole).unwrap();
-        assert_eq!(model.architecture, DEEPSEEK41_ARCHITECTURE);
+        let model = inspect(&first).unwrap();
+        assert_eq!(model.architecture, QWEN4_LITE_ARCHITECTURE);
         assert_eq!(model.shards.len(), 2);
-        assert!(STAGE_ARCHITECTURES.contains(&DEEPSEEK41_ARCHITECTURE));
+        assert!(model.ple_shard.is_some());
 
-        let slice = dir.join("ds41-slice.gguf");
+        let flash = dir.join("Flash.gguf");
+        write_model(&flash, "qwen4exp", &[("qwen4exp.expert_count", 512)], &[]);
+        assert_eq!(inspect(&flash).unwrap().architecture, STRATA_ARCHITECTURE);
+
+        let slice = dir.join("q4-slice.gguf");
         write_model(
             &slice,
-            "deepseek41",
+            "qwen4exp",
             &[
-                ("pom.start_layer", 20),
-                ("pom.end_layer", 39),
-                ("pom.original_block_count", 40),
+                ("qwen4exp.expert_count", 256),
+                ("pom.start_layer", 0),
+                ("pom.end_layer", 19),
+                ("pom.original_block_count", 41),
             ],
             &[],
         );
-        let stage = inspect(&slice).unwrap().stage.unwrap();
-        assert!(stage.last() && !stage.first());
+        assert!(inspect(&slice).unwrap_err().contains("one machine"));
     }
 
     #[test]
-    fn deepseek_coder_uses_its_separate_engram_last_shard() {
-        let dir = temp_dir("deepseek-coder");
-        let quant = dir.join("IQ2_XXS");
-        std::fs::create_dir(&quant).unwrap();
-        let first = quant.join("Coder-00001-of-00006.gguf");
-        for index in 1..=5 {
-            let shard = quant.join(format!("Coder-{index:05}-of-00006.gguf"));
-            write_model(&shard, "deepseek41", &[("split.count", 6)], &[]);
-        }
-        // Without the separate Engram, the set is incomplete; a sixth shard
-        // or an unrelated file must not silently stand in for it.
-        assert!(inspect(&first).unwrap_err().contains("missing model part"));
-        let table = dir.join("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf");
-        write_model(&table, "llama", &[], &[PLE_TENSOR]);
-        assert!(inspect(&first).unwrap_err().contains("missing model part"));
-        write_model(&table, "deepseek41-engram", &[], &[PLE_TENSOR]);
-        let model = inspect(&first).unwrap();
-        assert_eq!(model.shards.len(), 5);
-        assert_eq!(model.ple_shard.as_deref(), Some(table.as_path()));
-        write_gguf(
-            &table,
-            None,
-            &[("split.count", 6), ("split.no", 5)],
-            &[PLE_TENSOR],
+    fn inkling_runs_as_one_whole_file() {
+        let dir = temp_dir("inkling");
+        let file = dir.join("Inkling-2-Mini-UD-Q4_K_XL.gguf");
+        write_model(&file, "inkling2_loop", &[], &["output.weight"]);
+        let model = inspect(&file).unwrap();
+        assert_eq!(model.architecture, INKLING_ARCHITECTURE);
+        assert_eq!(model.shards.len(), 1);
+        assert!(!STAGE_ARCHITECTURES.contains(&INKLING_ARCHITECTURE));
+        let slice = dir.join("ink-slice.gguf");
+        write_model(
+            &slice,
+            "inkling2_loop",
+            &[
+                ("pom.start_layer", 0),
+                ("pom.end_layer", 11),
+                ("pom.original_block_count", 24),
+            ],
+            &[],
         );
-        assert_eq!(
-            inspect(&first).unwrap().ple_shard.as_deref(),
-            Some(table.as_path())
-        );
-        write_gguf(
-            &table,
-            None,
-            &[("split.count", 6), ("split.no", 4)],
-            &[PLE_TENSOR],
-        );
-        assert!(inspect(&first).unwrap_err().contains("missing model part"));
-        std::fs::remove_file(quant.join("Coder-00004-of-00006.gguf")).unwrap();
-        assert!(inspect(&first).unwrap_err().contains("missing model part"));
+        assert!(inspect(&slice).unwrap_err().contains("one machine"));
     }
 
     #[test]

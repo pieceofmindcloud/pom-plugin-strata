@@ -1,11 +1,11 @@
 # The Strata source this plugin builds: repository and branch. Every build takes the branch's head commit
 # (scripts/build-runtime.sh resolves it and records it in RUNTIME.json as strata_commit).
-# The llama.cpp commit is the one Strata's setup.py pins (LLAMA_CPP_COMMIT);
-# only its ggml (engine build) and gguf-py (pack tools) are used.
+# The engine vendors its own ggml and gguf-py (engine/third_party): LLAMA_CPP_COMMIT, the commit Strata's
+# terminal/setup.py pins, is only recorded in RUNTIME.json and the runtime keys.
 STRATA_REPOSITORY=https://github.com/pieceofmindcloud/Strata.git
 STRATA_BRANCH=pom
 LLAMA_CPP_COMMIT=3cf03257f219afbe7334045ff7c6a06ac68c627d
-# Strata's app (apps/host: the web shell with chats, tasks, workspaces and the agent) runs on this portable Node.js,
+# Strata's app (app/host: the web shell with chats, tasks, workspaces and the agent) runs on this portable Node.js,
 # which the runtime carries (scripts/build-app.sh). The agent is the DeepSeek Harness from npm at this exact version,
 # installed on the node the first time the app starts (src/app.rs), never in the plugin library or the runtime.
 NODE_VERSION=24.21.0

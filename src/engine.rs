@@ -31,6 +31,16 @@ const KV_TYPE_FROM: u32 = 8192;
 /// (Strata's setup does the same).
 const KV_STREAM_FROM: u32 = 65536;
 const KV_RESIDENT: &str = "32768";
+/// The helper that prepares Qwen4-35B-A3B and Inkling-2-Mini (src/prepare.py), written next to the run folder.
+const PREPARE: &str = "run/pom_strata_prepare.py";
+const PREPARE_SOURCE: &str = include_str!("prepare.py");
+/// What the helper writes in a Qwen4-35B-A3B pack: the 40-block trunk view and the uniform expert profile.
+const QWEN4_TRUNK: &str = "trunk40.gguf";
+const QWEN4_PROFILE: &str = "expert-profile-40x256.bin";
+/// The K/V formats Qwen4-35B-A3B's engine stores; int8 is Strata's default for it (docs/QWEN4_35B.md).
+const QWEN4_KV: [&str; 5] = ["fp16", "int8", "fp8", "k8v4", "q4_0"];
+/// The Loop adapter Strata offers for Qwen4-35B-A3B: used when it lies beside the model's files.
+const QWEN4_LOOP_FILE: &str = "Qwen4-35B-A3B-Loop.safetensors";
 
 /// What the POM asks for when it deploys a model on this node.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +62,8 @@ pub struct LoadRequest {
     /// (`--conversation-cache-slots`; `None` = the engine's 4): the deployment's `conversation_cache_*` settings.
     pub conversation_cache_mib: u64,
     pub conversation_cache_slots: Option<u32>,
+    /// The engine options of the deployment that are flags, not Strata's editable keys (taken out of `settings`).
+    pub options: EngineOptions,
     /// Engine settings the deployment chose (`crate::settings`).
     pub settings: serde_json::Map<String, Value>,
     /// A POM slice runs as one stage of a split across machines: the link
@@ -75,6 +87,76 @@ pub struct LoadRequest {
     /// model and its whole-model pack at run time (`--stage-layers`), with no
     /// slice file. `None` = the whole model, or a slice file as it is.
     pub range: Option<(u64, u64)>,
+}
+
+/// Engine flags the deployment may set (`crate::settings`, the plugin's own keys). Each is left to the engine's
+/// default when not set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineOptions {
+    /// `--ram-experts-gb N`: the RAM tier of the experts that do not fit the cards (0: none, the rest from the SSD).
+    pub ram_experts_gb: Option<f64>,
+    /// `--ssd-experts`: the experts that do not fit the cards are read from the SSD (a machine with little RAM).
+    pub ssd_experts: bool,
+    /// `--deterministic`: the same prompt and settings give the same answer (every missed expert on the GPU).
+    pub deterministic: bool,
+    /// `--conversation-spill-mib N`: the disk tier of the parked conversations (0: off; unset: the engine's cap).
+    pub conversation_spill_mib: Option<u64>,
+    /// `--conversation-spill-persist`: parked conversations on disk survive a restart.
+    pub conversation_spill_persist: bool,
+    /// Qwen4-35B-A3B's Loop adapter (`--loop-adapter`), when its file lies beside the model; `false` leaves it out.
+    pub qwen4_loop: bool,
+}
+
+impl EngineOptions {
+    /// Takes the plugin's keys out of the deployment's settings.
+    fn take(settings: &mut serde_json::Map<String, Value>) -> Self {
+        let flag = |settings: &mut serde_json::Map<String, Value>, key: &str| {
+            settings
+                .remove(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        Self {
+            ram_experts_gb: settings
+                .remove("ram_experts_gb")
+                .and_then(|value| value.as_f64())
+                .filter(|gb| gb.is_finite() && *gb >= 0.0),
+            ssd_experts: flag(settings, "ssd_experts"),
+            deterministic: flag(settings, "deterministic"),
+            conversation_spill_mib: settings
+                .remove("conversation_spill_mib")
+                .and_then(|value| value.as_u64()),
+            conversation_spill_persist: flag(settings, "conversation_spill_persist"),
+            qwen4_loop: settings
+                .remove("qwen4_loop")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
+        }
+    }
+
+    /// The flags for a whole model of `architecture`: Inkling's engine has the expert tiers only.
+    fn args(&self, architecture: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(gb) = self.ram_experts_gb {
+            args.extend(["--ram-experts-gb".to_string(), format!("{gb}")]);
+        }
+        if self.ssd_experts {
+            args.push("--ssd-experts".into());
+        }
+        if architecture == gguf::INKLING_ARCHITECTURE {
+            return args;
+        }
+        if self.deterministic {
+            args.push("--deterministic".into());
+        }
+        if let Some(mib) = self.conversation_spill_mib {
+            args.extend(["--conversation-spill-mib".to_string(), mib.to_string()]);
+        }
+        if self.conversation_spill_persist {
+            args.push("--conversation-spill-persist".into());
+        }
+        args
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +308,7 @@ impl LoadRequest {
             .and_then(Value::as_u64)
             .filter(|slots| *slots > 0)
             .map(|slots| slots.min(64) as u32);
+        let options = EngineOptions::take(&mut settings);
         let role = match value["role"].as_str() {
             None | Some("both") => None,
             Some(role @ ("prefill" | "shared")) => Some(role.to_owned()),
@@ -258,6 +341,7 @@ impl LoadRequest {
             kv,
             conversation_cache_mib,
             conversation_cache_slots,
+            options,
             settings,
             link: Link::from_json(&value["link"])?,
             session_dir: match value["session_dir"].as_str().filter(|dir| !dir.is_empty()) {
@@ -471,14 +555,14 @@ impl Snapshot {
             // A POM slice of a model runs as one stage of a split across machines.
             "stages": true,
             // Only Flash-Next runs in slices: the POM offers Qwen3.6 as the whole model only (stage_architectures).
+            // Inkling-2-Mini and Qwen4-35B-A3B run on one machine (inspect refuses their slices and ranges).
             "stage_architectures": gguf::STAGE_ARCHITECTURES,
             // The architectures whose stage it can also cut from the whole model (`range` in `engine.load`): the
-            // machine keeps the whole file, no slice is written - Flash-Next with Strata's --stage-layers, DeepSeek-V4.1
-            // with a pack of the range's layers read in place (range_pack_dir).
+            // machine keeps the whole file, no slice is written - Flash-Next with Strata's --stage-layers.
             // Qwen3.6 (strata-q36) cuts its stage from the whole file too (--stage-layers), one session, no drafts.
-            "stage_ranges": [gguf::STRATA_ARCHITECTURE, gguf::DEEPSEEK41_ARCHITECTURE, gguf::QWEN36_ARCHITECTURE],
-            // Where the POM offers a drafter file to choose: the other families' drafts are the engine's own.
-            "draft_architectures": [gguf::DEEPSEEK41_ARCHITECTURE],
+            "stage_ranges": [gguf::STRATA_ARCHITECTURE, gguf::QWEN36_ARCHITECTURE],
+            // Where the POM offers a drafter file to choose: every family's drafts are the engine's own.
+            "draft_architectures": [],
             // The POM settings that apply to those stages (the nodes carry the hidden state between them), and the
             // prefill/decode role of a machine that runs the whole model.
             "pom_settings": [
@@ -1115,30 +1199,25 @@ impl Manager {
             }
         }
         let qwen36 = model.architecture == gguf::QWEN36_ARCHITECTURE;
-        let deepseek41 = model.architecture == gguf::DEEPSEEK41_ARCHITECTURE;
-        // Sessions carry a prompt from a prefill machine to a decode machine, and this engine's are off here: a
-        // machine that only shares the whole model with others answers on its own.
-        if deepseek41 && matches!(request.role.as_deref(), Some("prefill" | "decode")) {
-            return self.fail(
-                "the prefill/decode split runs Qwen3.8-Flash-Next only; deploy DeepSeek-V4.1-Flash without it".into(),
-            );
+        let qwen4 = model.architecture == gguf::QWEN4_LITE_ARCHITECTURE;
+        let inkling = model.architecture == gguf::INKLING_ARCHITECTURE;
+        let family = family_name(&model.architecture);
+        // Only Flash-Next hands a prompt over between machines (a session restored in a batch slot): a prefill
+        // machine cannot work for the others, but a machine that only shares the whole model with others answers on
+        // its own, without sessions
+        if (qwen36 || qwen4 || inkling) && request.role.as_deref() == Some("prefill") {
+            return self.fail(format!(
+                "a prefill machine runs Qwen3.8-Flash-Next only; give this {family} machine the prefill and decode \
+                 role"
+            ));
         }
-        // Qwen3.6's engine has no batch slots to hand a prompt over in: a prefill machine cannot work, but a machine
-        // that only shares the whole model with others answers on its own, without sessions
-        if qwen36 && request.role.as_deref() == Some("prefill") {
-            return self.fail(
-                "a prefill machine runs Qwen3.8-Flash-Next only; give this Qwen3.6-35B-A3B machine the prefill and \
-                 decode role"
-                    .into(),
-            );
-        }
-        if qwen36 && request.role.is_some() {
-            self.append_log(
-                "Qwen3.6-35B-A3B shares no sessions with the other machines: each one reads its own prompts",
-            );
+        if (qwen36 || qwen4 || inkling) && request.role.is_some() {
+            self.append_log(&format!(
+                "{family} shares no sessions with the other machines: each one reads its own prompts"
+            ));
             request.role = None;
         }
-        let pack = range_pack_dir(self.pack_dir(&request.model_path), &model);
+        let pack = self.pack_dir(&request.model_path);
         let drafter = request.mtp_draft_path.as_deref();
         if pack_ready(&pack, &model, drafter) {
             return self.serve(runtime, request, &model, pack);
@@ -1152,31 +1231,28 @@ impl Manager {
             Ok(command) => command,
             Err(error) => return self.fail(error),
         };
-        // Qwen3.6-35B-A3B needs only its tokenizer: the engine reads the GGUF itself (as Strata's setup does).
-        let tool = if deepseek41 {
-            "strata/tools/dsv41/pack_gguf.py"
-        } else if qwen36 {
-            "strata/tools/strata_tokenizer.py"
-        } else {
-            "strata/tools/iq_pack.py"
-        };
-        command.arg(runtime.join(tool));
-        if deepseek41 {
-            let drafter = deepseek41_drafter(&model, request.mtp_draft_path.as_deref());
-            if let Some(path) = drafter {
-                self.append_log(&format!("[pom] DSpark drafter: {}", path.display()));
+        if qwen4 || inkling {
+            // More than one tool (src/prepare.py): Qwen4-35B-A3B's trunk view, pack and expert profile; Inkling's
+            // tokenizer, which its own engine exports from the GGUF.
+            let helper = self.base.join(PREPARE);
+            if let Err(error) = std::fs::write(&helper, PREPARE_SOURCE) {
+                return self.fail(format!("cannot write the preparation helper: {error}"));
             }
-            let range = model.stage.filter(|_| model.range);
-            let engram = model
-                .ple_shard
-                .as_deref()
-                .filter(|table| !model.shards.iter().any(|shard| shard.as_path() == *table));
-            match deepseek41_pack_args(&model.shards, &pack, drafter, range, engram) {
-                Ok(args) => command.args(args),
-                Err(error) => return self.fail(error),
-            };
-        } else {
             command
+                .arg(helper)
+                .arg(if qwen4 { "qwen4" } else { "inkling" })
+                .arg(&runtime)
+                .arg(&request.model_path)
+                .arg(&pack);
+        } else {
+            // Qwen3.6-35B-A3B needs only its tokenizer: the engine reads the GGUF itself (as Strata's setup does).
+            let tool = if qwen36 {
+                "strata/tools/strata_tokenizer.py"
+            } else {
+                "strata/tools/iq_pack.py"
+            };
+            command
+                .arg(runtime.join(tool))
                 .arg("--gguf")
                 .arg(&request.model_path)
                 .arg("--out")
@@ -1254,25 +1330,39 @@ impl Manager {
             Ok(port) => port,
             Err(error) => return self.fail(error),
         };
-        if model.architecture == gguf::DEEPSEEK41_ARCHITECTURE {
-            if request.mmproj_path.is_some() {
-                self.append_log(
-                    "[pom] DeepSeek-V4.1-Flash runs text only here: the projector is not used",
-                );
-            }
-            let prev = request.link.as_ref().and_then(|link| link.prev_port);
-            let drafter = deepseek41_drafter(model, request.mtp_draft_path.as_deref()).is_some();
-            let args = deepseek41_engine_args(&pack, request.context, prev, drafter);
-            if model.stage.is_some_and(|stage| !stage.last()) {
-                return self.serve_stage(runtime, request, args, port, "engine/strata-dsv41");
-            }
+        if model.architecture == gguf::INKLING_ARCHITECTURE {
+            let mut args = inkling_engine_args(&request.model_path, request.context);
+            args.extend(request.options.args(gguf::INKLING_ARCHITECTURE));
             return self.start_server(
                 runtime,
                 request,
                 args,
                 pack,
                 port,
-                Some(gguf::DEEPSEEK41_ARCHITECTURE),
+                Some(gguf::INKLING_ARCHITECTURE),
+            );
+        }
+        if model.architecture == gguf::QWEN4_LITE_ARCHITECTURE {
+            let Some(ple) = model.ple_shard.clone() else {
+                return self.fail(
+                    "Qwen4-35B-A3B needs its second GGUF file, which holds the PLE table, beside the first".into(),
+                );
+            };
+            let loop_adapter = qwen4_loop_adapter(&request);
+            if let Some(path) = &loop_adapter {
+                self.append_log(&format!(
+                    "[pom] Qwen4-35B-A3B Loop adapter: {}",
+                    path.display()
+                ));
+            }
+            let args = qwen4_engine_args(&pack, &ple, &request, loop_adapter.as_deref());
+            return self.start_server(
+                runtime,
+                request,
+                args,
+                pack,
+                port,
+                Some(gguf::QWEN4_LITE_ARCHITECTURE),
             );
         }
         if model.architecture == gguf::QWEN36_ARCHITECTURE && model.range {
@@ -1405,6 +1495,10 @@ impl Manager {
             args.push(request.kv.clone());
         }
         args.extend(conversation_cache_args(&request));
+        // The deployment's engine flags apply to a machine that serves the whole model.
+        if model.stage.is_none() {
+            args.extend(request.options.args(gguf::STRATA_ARCHITECTURE));
+        }
         if request.context >= KV_STREAM_FROM {
             args.push("--kv-resident".into());
             args.push(KV_RESIDENT.into());
@@ -1459,14 +1553,22 @@ impl Manager {
             .lock()
             .map(|snapshot| snapshot.api_key.clone())
             .unwrap_or_default();
-        let deepseek41 = arch == Some(gguf::DEEPSEEK41_ARCHITECTURE);
-        let engine = if deepseek41 {
-            "engine/strata-dsv41"
-        } else {
-            "engine/strata"
+        let inkling = arch == Some(gguf::INKLING_ARCHITECTURE);
+        let engine = match arch {
+            Some(gguf::INKLING_ARCHITECTURE) => "engine/strata-inkling",
+            Some(gguf::QWEN4_LITE_ARCHITECTURE) => "engine/strata-q4-lite",
+            _ => "engine/strata",
         };
+        let program = runtime::exe(&runtime, engine);
+        if !program.is_file() {
+            return self.fail(format!(
+                "this Strata runtime has no {} ({}): build the runtime again (scripts/build-runtime.sh)",
+                family_name(arch.unwrap_or(gguf::STRATA_ARCHITECTURE)),
+                program.display()
+            ));
+        }
         let mut config = json!({
-            "exe": runtime::exe(&runtime, engine).display().to_string(),
+            "exe": program.display().to_string(),
             "args": args,
             "cwd": self.base.join("run").display().to_string(),
             "tokenizer": pack.join("tokenizer").display().to_string(),
@@ -1481,6 +1583,10 @@ impl Manager {
         if let Some(arch) = arch {
             config["arch"] = json!(arch);
         }
+        if inkling {
+            // DFlash 2, Inkling's one drafter, is a file of its own this plugin does not fetch: plain decoding.
+            config["drafting"] = json!("off");
+        }
         // Several GPUs share the model (or this stage's layers): the bridge adds the layer split for a list.
         // The cards are numbered as the backend's runtime numbers them (HIP_VISIBLE_DEVICES for AMD).
         if let Some(gpu) = config_gpu(request.backend_gpus(), arch) {
@@ -1489,7 +1595,12 @@ impl Manager {
         config["gpus_asked"] = json!(!request.backend_gpus().is_empty());
         // Vision: the projector is read on the CPU, so the image encoder does not take VRAM from the model.
         // Strata's vision section names its encoder, the projector and the model the projector belongs to.
-        if let Some(mmproj) = request.mmproj_path.as_ref().filter(|_| !deepseek41) {
+        if inkling && request.mmproj_path.is_some() {
+            self.append_log(
+                "[pom] Inkling-2-Mini reads images with its own Vision shard, not a projector: text only here",
+            );
+        }
+        if let Some(mmproj) = request.mmproj_path.as_ref().filter(|_| !inkling) {
             let encoder = runtime::exe(&runtime, "engine/strata-vision");
             if !encoder.is_file() {
                 return self.fail(format!(
@@ -1569,8 +1680,8 @@ impl Manager {
             .arg(&config_path)
             .arg("--port")
             .arg(port.to_string());
-        // DeepSeek-V4.1-Flash's sessions are not saved here: a split holds its state across machines.
-        if let Some(dir) = request.session_dir.as_ref().filter(|_| !deepseek41) {
+        // Inkling-2-Mini's engine has no session save: its conversations stay in its own cache.
+        if let Some(dir) = request.session_dir.as_ref().filter(|_| !inkling) {
             command.env("POM_STRATA_SESSIONS", dir);
         }
         self.append_log(&format!(
@@ -1650,18 +1761,14 @@ impl Manager {
                     .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
                     .env("CUDA_VISIBLE_DEVICES", list.join(","));
             }
-            // strata-dsv41 spreads its layers over every card it sees and has no --layer-split ("unknown option")
-            if gpus.len() > 1 && engine != "engine/strata-dsv41" {
+            if gpus.len() > 1 {
                 command.args(["--layer-split", "auto"]);
             }
         }
         // The bridge applies the deployment's engine settings to a whole model or the last stage; an earlier stage
         // runs the engine alone, and of those settings only the VRAM reserve is about it (the rest are about
         // answering). Without this it was dropped, and the stage left the engine's default free.
-        command.args(vram_reserve_args(
-            &request.settings,
-            engine == "engine/strata-dsv41",
-        ));
+        command.args(vram_reserve_args(&request.settings));
         if request.backend() == runtime::Backend::Hip {
             let lib = runtime.join("lib");
             let path = match std::env::var_os("LD_LIBRARY_PATH") {
@@ -1905,7 +2012,7 @@ impl Manager {
                         return self.fail(error);
                     }
                 }
-                let pack = range_pack_dir(self.pack_dir(&request.model_path), &model);
+                let pack = self.pack_dir(&request.model_path);
                 if !status.success()
                     || !pack_ready(&pack, &model, request.mtp_draft_path.as_deref())
                 {
@@ -2010,12 +2117,10 @@ fn apply_range(model: &mut gguf::Model, start: u64, end: u64) -> Result<(), Stri
         return Err("a range is cut from the whole model; this file is already a POM slice".into());
     }
     if model.architecture != gguf::STRATA_ARCHITECTURE
-        && model.architecture != gguf::DEEPSEEK41_ARCHITECTURE
         && model.architecture != gguf::QWEN36_ARCHITECTURE
     {
         return Err(
-            "Strata splits only Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and DeepSeek-V4.1-Flash across machines"
-                .into(),
+            "Strata splits only Qwen3.8-Flash-Next and Qwen3.6-35B-A3B across machines".into(),
         );
     }
     if start > end || end >= model.layers {
@@ -2033,137 +2138,111 @@ fn apply_range(model: &mut gguf::Model, start: u64, end: u64) -> Result<(), Stri
     Ok(())
 }
 
-/// A DeepSeek-V4.1 range has a pack of its own (`pack_gguf.py --layers`: its layers renumbered from 0, the tensors
-/// still read in place from the whole model's files), beside the whole model's: Flash-Next's ranges share the whole
-/// pack and cut the stage at run time (`--stage-layers`), strata-dsv41 has no such option.
-fn range_pack_dir(pack: PathBuf, model: &gguf::Model) -> PathBuf {
-    match model.stage {
-        Some(stage) if model.range && model.architecture == gguf::DEEPSEEK41_ARCHITECTURE => {
-            let name = pack
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            pack.with_file_name(format!("{name}-L{}-{}", stage.start, stage.end))
-        }
-        _ => pack,
-    }
-}
-
-/// `tools/dsv41/pack_gguf.py` reads the shards by name from their folder. A range of the whole model is packed as
-/// a slice would be (`--layers`).
-fn deepseek41_pack_args(
-    shards: &[PathBuf],
-    pack: &Path,
-    drafter: Option<&Path>,
-    range: Option<gguf::Stage>,
-    engram: Option<&Path>,
-) -> Result<Vec<String>, String> {
-    let folder = shards
-        .first()
-        .and_then(|first| first.parent())
-        .ok_or("the model has no folder")?;
-    let mut args = vec![
-        "--model".to_string(),
-        folder.display().to_string(),
-        "--out".to_string(),
-        pack.display().to_string(),
-        "--shards".to_string(),
-    ];
-    for shard in shards {
-        let name = shard
-            .file_name()
-            .ok_or_else(|| format!("no file name in {}", shard.display()))?;
-        args.push(name.to_string_lossy().into_owned());
-    }
-    if let Some(table) = engram {
-        args.push("--engram".to_string());
-        args.push(table.display().to_string());
-    }
-    if let Some(stage) = range {
-        args.push("--layers".to_string());
-        args.push(format!("{}-{}", stage.start, stage.end));
-    }
-    if let Some(drafter) = drafter {
-        // The noise token and the markov rank are constants of the model the IST-DAS files do not carry; Strata's
-        // setup states them too, and a pack with noise id 0 drafts deep less often.
-        args.extend([
-            "--dspark-gguf".to_string(),
-            drafter.display().to_string(),
-            "--dspark-noise-token".to_string(),
-            "128799".to_string(),
-            "--dspark-markov-rank".to_string(),
-            "256".to_string(),
-        ]);
-    }
-    Ok(args)
-}
-
-/// The drafter the deployment chose, for the stage with the head: it reads layers 37-39 and borrows the head, so the
-/// earlier stages have no use for it.
-fn deepseek41_drafter<'a>(model: &gguf::Model, chosen: Option<&'a Path>) -> Option<&'a Path> {
-    if model.stage.is_some_and(|stage| !stage.last()) {
-        return None;
-    }
-    chosen
-}
-
-/// A pack made for no drafter, or for another one, is made again. One that has a drafter serves without it too: the
-/// engine leaves it out with `--dspark none`.
-fn deepseek41_pack_ready(pack: &Path, drafter: Option<&Path>) -> bool {
-    if !pack.join("ds4.txt").is_file() || !pack.join("tokenizer/vocab.json").is_file() {
-        return false;
-    }
-    let Ok(tensors) = std::fs::read_to_string(pack.join("tensors.txt")) else {
-        return false;
-    };
-    drafter.is_none_or(|drafter| {
-        tensors.contains(" mtp.0.")
-            && drafter
-                .file_name()
-                .is_some_and(|name| tensors.contains(&*name.to_string_lossy()))
-    })
-}
-
-/// The deployment's `vram_reserve_mib`, as the engine's option: `strata-dsv41` names it `--reserve-mib`, the Qwen
-/// engine `--vram-reserve-mib` (the bridge renames it the same way for a whole model). Empty when not set.
-fn vram_reserve_args(settings: &serde_json::Map<String, Value>, deepseek41: bool) -> Vec<String> {
+/// The deployment's `vram_reserve_mib`, as the engine's option (the bridge renames it the same way for a whole
+/// model). Empty when not set.
+fn vram_reserve_args(settings: &serde_json::Map<String, Value>) -> Vec<String> {
     let Some(mib) = settings.get("vram_reserve_mib").and_then(Value::as_u64) else {
         return Vec::new();
     };
-    let flag = if deepseek41 {
-        "--reserve-mib"
-    } else {
-        "--vram-reserve-mib"
-    };
-    vec![flag.to_owned(), mib.to_string()]
+    vec!["--vram-reserve-mib".to_owned(), mib.to_string()]
 }
 
-/// What `strata-dsv41` takes: it places the experts itself and has no flag for the rest of the Qwen engine's.
-fn deepseek41_engine_args(
+/// The families' names, for messages.
+fn family_name(architecture: &str) -> &'static str {
+    match architecture {
+        gguf::QWEN36_ARCHITECTURE => "Qwen3.6-35B-A3B",
+        gguf::QWEN4_LITE_ARCHITECTURE => "Qwen4-35B-A3B",
+        gguf::INKLING_ARCHITECTURE => "Inkling-2-Mini",
+        _ => "Qwen3.8-Flash-Next",
+    }
+}
+
+/// What `strata-inkling` takes (Strata's setup for an Inkling GGUF): the file as it is and the context. Strata's server
+/// adds the rest for this family (serve/inkling_kind.py: the cards, the drafter choice, the conversation cache).
+fn inkling_engine_args(model: &Path, context: u32) -> Vec<String> {
+    vec![
+        "--native".into(),
+        model.display().to_string(),
+        "--max-context".into(),
+        context.to_string(),
+    ]
+}
+
+/// The Loop adapter for Qwen4-35B-A3B: on unless the deployment turned it off (`qwen4_loop`), when Strata's file
+/// lies beside the model.
+fn qwen4_loop_adapter(request: &LoadRequest) -> Option<PathBuf> {
+    if !request.options.qwen4_loop {
+        return None;
+    }
+    let file = request.model_path.parent()?.join(QWEN4_LOOP_FILE);
+    file.is_file().then_some(file)
+}
+
+/// What `strata-q4-lite` takes for a Qwen4-35B-A3B GGUF (Strata's qwen4_family.gguf_engine_args): the pack and the
+/// trunk view the helper wrote, the PLE table read in place from the second file, the uniform expert profile, the
+/// K/V format and lookup drafting (the MTP drafter Strata builds from the Qwen repository is not fetched here).
+fn qwen4_engine_args(
     pack: &Path,
-    context: u32,
-    prev_port: Option<u16>,
-    drafter: bool,
+    ple: &Path,
+    request: &LoadRequest,
+    loop_adapter: Option<&Path>,
 ) -> Vec<String> {
+    let trunk = pack.join(QWEN4_TRUNK).display().to_string();
     let mut args = vec![
         "--pack".to_string(),
         pack.display().to_string(),
-        "--max-context".to_string(),
-        context.to_string(),
+        "--native".into(),
+        trunk.clone(),
+        "--native-dense-gguf".into(),
+        trunk,
+        "--ple-gguf".into(),
+        ple.display().to_string(),
+        "--expert-profile".into(),
+        pack.join(QWEN4_PROFILE).display().to_string(),
+        "--expert-cache".into(),
+        "auto".into(),
+        "--prefill".into(),
+        "4096".into(),
+        "--kv".into(),
+        if QWEN4_KV.contains(&request.kv.as_str()) {
+            request.kv.clone()
+        } else {
+            "int8".into()
+        },
     ];
-    if let Some(port) = prev_port {
-        args.push("--stage-prev".to_string());
-        args.push(format!("127.0.0.1:{port}"));
+    if let Some(path) = loop_adapter {
+        args.extend([
+            "--loop-adapter".to_string(),
+            path.display().to_string(),
+            "--loop-passes".into(),
+            "2".into(),
+            "--loop-coda".into(),
+            "universal".into(),
+        ]);
     }
-    // Asked for outright: "auto" leaves it out where the routed experts are far more than the GPUs hold.
-    args.push("--dspark".to_string());
-    args.push(if drafter { "on" } else { "none" }.to_string());
+    args.extend(["--spec".to_string(), "2".into()]);
+    args.push("--max-context".into());
+    args.push(request.context.to_string());
+    args.extend(conversation_cache_args(request));
+    if request.context >= KV_STREAM_FROM {
+        args.push("--kv-resident".into());
+        args.push(KV_RESIDENT.into());
+    }
+    args.extend(request.options.args(gguf::QWEN4_LITE_ARCHITECTURE));
     args
 }
 
 fn pack_ready(pack: &Path, model: &gguf::Model, drafter: Option<&Path>) -> bool {
-    if model.architecture == gguf::DEEPSEEK41_ARCHITECTURE {
-        return deepseek41_pack_ready(pack, deepseek41_drafter(model, drafter));
+    let _ = drafter;
+    if model.architecture == gguf::INKLING_ARCHITECTURE {
+        return pack.join("tokenizer/vocab.json").is_file()
+            && pack.join("tokenizer/chat_template.jinja").is_file();
+    }
+    if model.architecture == gguf::QWEN4_LITE_ARCHITECTURE {
+        return pack.join(QWEN4_TRUNK).is_file()
+            && pack.join(QWEN4_PROFILE).is_file()
+            && pack.join("native_experts.txt").is_file()
+            && pack.join("tokenizer/vocab.json").is_file();
     }
     if model.architecture == gguf::QWEN36_ARCHITECTURE {
         return pack.join("tokenizer/vocab.json").is_file()
@@ -2348,11 +2427,11 @@ mod tests {
         );
         assert_eq!(
             snapshot.service()["stage_ranges"][1],
-            gguf::DEEPSEEK41_ARCHITECTURE
+            gguf::QWEN36_ARCHITECTURE
         );
         assert_eq!(
-            snapshot.service()["stage_ranges"][2],
-            gguf::QWEN36_ARCHITECTURE
+            snapshot.service()["architectures"][2],
+            gguf::INKLING_ARCHITECTURE
         );
         assert_eq!(snapshot.service()["vision"], true);
         assert_eq!(snapshot.service()["pom_settings"][1], "hidden_state_dtype");
@@ -2426,21 +2505,9 @@ mod tests {
         apply_range(&mut qwen36, 0, 23).unwrap();
         assert!(qwen36.range && qwen36.stage.unwrap().first() && !qwen36.stage.unwrap().last());
         assert!(apply_range(&mut whole(gguf::QWEN36_ARCHITECTURE), 30, 48).is_err());
-        let mut deepseek = whole(gguf::DEEPSEEK41_ARCHITECTURE);
-        apply_range(&mut deepseek, 14, 19).unwrap();
-        assert!(
-            deepseek.range && !deepseek.stage.unwrap().first() && !deepseek.stage.unwrap().last()
-        );
-        assert_eq!(
-            range_pack_dir(PathBuf::from("/b/packs/m-1a2b"), &deepseek),
-            PathBuf::from("/b/packs/m-1a2b-L14-19"),
-            "a DeepSeek-V4.1 range has a pack of its own"
-        );
-        assert_eq!(
-            range_pack_dir(PathBuf::from("/b/packs/m-1a2b"), &model),
-            PathBuf::from("/b/packs/m-1a2b"),
-            "a Flash-Next range shares the whole model's pack"
-        );
+        // Qwen4-35B-A3B and Inkling-2-Mini run on one machine.
+        assert!(apply_range(&mut whole(gguf::QWEN4_LITE_ARCHITECTURE), 0, 19).is_err());
+        assert!(apply_range(&mut whole(gguf::INKLING_ARCHITECTURE), 0, 11).is_err());
         let mut slice = whole(gguf::STRATA_ARCHITECTURE);
         slice.stage = Some(gguf::Stage {
             start: 0,
@@ -2458,40 +2525,6 @@ mod tests {
             "model_path": abs("/m/x.gguf"), "range": {"start_layer": 9, "end_layer": 3}
         }))
         .is_err());
-    }
-
-    #[test]
-    fn deepseek41_uses_the_chosen_drafter_on_the_stage_with_the_head_only() {
-        let slice = PathBuf::from("/m/cd91.gguf");
-        let model = |stage: Option<gguf::Stage>| gguf::Model {
-            architecture: gguf::DEEPSEEK41_ARCHITECTURE.into(),
-            shards: vec![slice.clone()],
-            ple_shard: None,
-            layers: 40,
-            stage,
-            range: false,
-        };
-        let chosen = PathBuf::from("/d/dspark.gguf");
-        let last = gguf::Stage {
-            start: 20,
-            end: 39,
-            total: 40,
-        };
-        let first = gguf::Stage {
-            start: 0,
-            end: 19,
-            total: 40,
-        };
-        assert_eq!(
-            deepseek41_drafter(&model(Some(last)), Some(&chosen)),
-            Some(chosen.as_path())
-        );
-        assert_eq!(
-            deepseek41_drafter(&model(None), Some(&chosen)),
-            Some(chosen.as_path())
-        );
-        assert_eq!(deepseek41_drafter(&model(Some(first)), Some(&chosen)), None);
-        assert_eq!(deepseek41_drafter(&model(Some(last)), None), None);
     }
 
     #[test]
@@ -2521,66 +2554,6 @@ mod tests {
     }
 
     #[test]
-    fn deepseek41_pack_names_the_drafter_and_the_constants_its_gguf_lacks() {
-        let args = deepseek41_pack_args(
-            &[PathBuf::from("/m/a.gguf")],
-            Path::new("/p"),
-            Some(Path::new("/d/dspark.gguf")),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            args[args.len() - 6..],
-            [
-                "--dspark-gguf",
-                "/d/dspark.gguf",
-                "--dspark-noise-token",
-                "128799",
-                "--dspark-markov-rank",
-                "256",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_pack_is_made_again_for_another_drafter() {
-        let pack = std::env::temp_dir().join(format!("pom-ds41-pack-{}", std::process::id()));
-        std::fs::create_dir_all(pack.join("tokenizer")).unwrap();
-        std::fs::write(pack.join("ds4.txt"), b"x").unwrap();
-        std::fs::write(pack.join("tokenizer/vocab.json"), b"{}").unwrap();
-        std::fs::write(
-            pack.join("tensors.txt"),
-            "file 0 a.gguf\nt layers.0.x F32 0 0 4 1\n",
-        )
-        .unwrap();
-        let chosen = PathBuf::from("/d/dspark-q8.gguf");
-        let other = PathBuf::from("/d/dspark-bf16.gguf");
-        assert!(deepseek41_pack_ready(&pack, None));
-        assert!(!deepseek41_pack_ready(&pack, Some(&chosen)));
-        std::fs::write(
-            pack.join("tensors.txt"),
-            "file 0 a.gguf\nfile 1 ../d/dspark-q8.gguf\nt mtp.0.main_proj.weight F32 1 0 4 1\n",
-        )
-        .unwrap();
-        assert!(deepseek41_pack_ready(&pack, Some(&chosen)));
-        assert!(!deepseek41_pack_ready(&pack, Some(&other)));
-        assert!(
-            deepseek41_pack_ready(&pack, None),
-            "the engine leaves the drafter out with --dspark none"
-        );
-        let _ = std::fs::remove_dir_all(pack);
-    }
-
-    #[test]
-    fn deepseek41_turns_the_drafter_on_or_leaves_it_out() {
-        let on = deepseek41_engine_args(Path::new("/p"), 8192, None, true);
-        assert_eq!(on[on.len() - 2..], ["--dspark", "on"]);
-        let off = deepseek41_engine_args(Path::new("/p"), 8192, None, false);
-        assert_eq!(off[off.len() - 2..], ["--dspark", "none"]);
-    }
-
-    #[test]
     fn only_qwen36_is_held_to_the_first_card() {
         assert_eq!(config_gpu(&[], None), None);
         assert_eq!(
@@ -2593,7 +2566,7 @@ mod tests {
         );
         assert_eq!(config_gpu(&[0, 1], None), Some(json!([0, 1])));
         assert_eq!(
-            config_gpu(&[0, 1], Some(gguf::DEEPSEEK41_ARCHITECTURE)),
+            config_gpu(&[0, 1], Some(gguf::INKLING_ARCHITECTURE)),
             Some(json!([0, 1]))
         );
     }
@@ -2629,13 +2602,8 @@ mod tests {
             None
         )));
         assert!(!pack_needs_compat_bf16(&model(
-            gguf::DEEPSEEK41_ARCHITECTURE,
-            1,
-            Some(stage)
-        )));
-        assert!(!pack_needs_compat_bf16(&model(
-            gguf::DEEPSEEK41_ARCHITECTURE,
-            6,
+            gguf::QWEN4_LITE_ARCHITECTURE,
+            2,
             None
         )));
         assert!(!pack_needs_compat_bf16(&model(
@@ -2645,93 +2613,72 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn a_deepseek41_range_packs_only_its_layers() {
-        let shards = vec![PathBuf::from("/m/IQ2/a-00001-of-00002.gguf")];
-        let range = gguf::Stage {
-            start: 8,
-            end: 13,
-            total: 40,
-        };
-        let args = deepseek41_pack_args(&shards, Path::new("/p"), None, Some(range), None).unwrap();
-        assert_eq!(args[args.len() - 2..], ["--layers", "8-13"]);
-    }
-
-    #[test]
-    fn deepseek41_packs_with_its_own_tool_from_the_model_folder() {
-        let shards = vec![
-            PathBuf::from("/m/IQ2/a-00001-of-00002.gguf"),
-            PathBuf::from("/m/IQ2/a-00002-of-00002.gguf"),
-        ];
-        assert_eq!(
-            deepseek41_pack_args(&shards, Path::new("/p"), None, None, None).unwrap(),
-            [
-                "--model",
-                "/m/IQ2",
-                "--out",
-                "/p",
-                "--shards",
-                "a-00001-of-00002.gguf",
-                "a-00002-of-00002.gguf",
-            ]
-        );
-    }
-
-    #[test]
-    fn deepseek_coder_passes_the_separate_engram_and_range() {
-        let shards = vec![PathBuf::from("/m/IQ2/Coder-00001-of-00006.gguf")];
-        let table = Path::new("/m/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf");
-        let range = gguf::Stage {
-            start: 20,
-            end: 39,
-            total: 40,
-        };
-        let args =
-            deepseek41_pack_args(&shards, Path::new("/p"), None, Some(range), Some(table)).unwrap();
-        assert_eq!(
-            args[6..],
-            [
-                "--engram",
-                "/m/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf",
-                "--layers",
-                "20-39"
-            ]
-        );
-    }
-
-    #[test]
-    fn deepseek41_starts_from_the_pack_and_links_to_the_earlier_stage() {
-        assert_eq!(
-            deepseek41_engine_args(Path::new("/p"), 8192, Some(4100), false),
-            [
-                "--pack",
-                "/p",
-                "--max-context",
-                "8192",
-                "--stage-prev",
-                "127.0.0.1:4100",
-                "--dspark",
-                "none",
-            ]
-        );
-        assert_eq!(
-            deepseek41_engine_args(Path::new("/p"), 8192, None, false),
-            ["--pack", "/p", "--max-context", "8192", "--dspark", "none"]
-        );
-    }
-
     /// An earlier stage runs the engine alone: the deployment's VRAM reserve reaches it in the engine's own name.
     #[test]
     fn an_earlier_stage_takes_the_vram_reserve_in_its_engine_s_name() {
         let settings = json!({"vram_reserve_mib": 500, "reasoning_effort": "none"});
-        let settings = settings.as_object().unwrap();
-        assert_eq!(vram_reserve_args(settings, true), ["--reserve-mib", "500"]);
         assert_eq!(
-            vram_reserve_args(settings, false),
+            vram_reserve_args(settings.as_object().unwrap()),
             ["--vram-reserve-mib", "500"]
         );
         let none = json!({"reasoning_effort": "none"});
-        assert!(vram_reserve_args(none.as_object().unwrap(), true).is_empty());
+        assert!(vram_reserve_args(none.as_object().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn qwen4_runs_from_its_trunk_view_with_the_ple_table_in_place() {
+        let dir = std::env::temp_dir().join(format!("pom-strata-q4args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        std::fs::write(&model, b"").unwrap();
+        let mut request = LoadRequest::from_json(&json!({
+            "model_path": model.display().to_string(), "n_ctx": 131072,
+            "settings": {"kv_cache": "k8v4"}
+        }))
+        .unwrap();
+        let args = qwen4_engine_args(Path::new("/p"), Path::new("/m/b.gguf"), &request, None);
+        let at = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(at("--native"), "/p/trunk40.gguf");
+        assert_eq!(at("--native-dense-gguf"), "/p/trunk40.gguf");
+        assert_eq!(at("--ple-gguf"), "/m/b.gguf");
+        assert_eq!(at("--expert-profile"), "/p/expert-profile-40x256.bin");
+        assert_eq!(at("--kv"), "k8v4");
+        assert_eq!(at("--max-context"), "131072");
+        assert_eq!(at("--kv-resident"), KV_RESIDENT);
+        assert!(!args.contains(&"--loop-adapter".to_string()));
+        request.kv = "turbo".into();
+        let args = qwen4_engine_args(Path::new("/p"), Path::new("/m/b.gguf"), &request, None);
+        assert_eq!(
+            args[args.iter().position(|a| a == "--kv").unwrap() + 1],
+            "int8"
+        );
+
+        assert_eq!(qwen4_loop_adapter(&request), None);
+        let adapter = dir.join(QWEN4_LOOP_FILE);
+        std::fs::write(&adapter, b"").unwrap();
+        assert_eq!(qwen4_loop_adapter(&request), Some(adapter.clone()));
+        let args = qwen4_engine_args(
+            Path::new("/p"),
+            Path::new("/m/b.gguf"),
+            &request,
+            Some(&adapter),
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--loop-passes" && w[1] == "2"));
+        request.options.qwen4_loop = false;
+        assert_eq!(qwen4_loop_adapter(&request), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling_runs_from_its_gguf_as_it_is() {
+        assert_eq!(
+            inkling_engine_args(Path::new("/m/ink.gguf"), 32768),
+            ["--native", "/m/ink.gguf", "--max-context", "32768"]
+        );
+        assert_eq!(family_name(gguf::INKLING_ARCHITECTURE), "Inkling-2-Mini");
     }
 
     #[test]

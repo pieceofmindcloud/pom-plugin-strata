@@ -1381,17 +1381,8 @@ def apply_pom_settings(argv: list[str]) -> None:
         print(f"[pom] engine settings: {', '.join(changed) or 'no change'}", flush=True)
     # the same setting turns on the engine's asynchronous session write (SAVING, then the file on a thread)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    # strata-dsv41 names the VRAM reserve --reserve-mib; Strata's rules write the Qwen engine's --vram-reserve-mib,
-    # which it refuses ("unknown option") and the load never starts. They write it in "user_args" too, which the
-    # server merges over "args" at every start (strata_control/user_args.py): renamed in both, or the merge brings the
-    # Qwen name back.
-    if cfg.get("arch") == "deepseek41":
-        for key in ("args", "user_args"):
-            listed = cfg.get(key)
-            if isinstance(listed, list) and "--vram-reserve-mib" in listed:
-                cfg[key] = ["--reserve-mib" if a == "--vram-reserve-mib" else a for a in listed]
-        args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    if SESSIONS_ON and "--session-async-save" not in args and cfg.get("arch") != "deepseek41":
+    # strata-inkling (Inkling-2-Mini's own program) has no asynchronous session write: its sessions stay off here.
+    if SESSIONS_ON and "--session-async-save" not in args and cfg.get("arch") != "inkling2_loop":
         cfg["args"] = [*args, "--session-async-save"]
     ENGINE_ARGS[:] = [str(a) for a in cfg.get("args") or []]
     path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

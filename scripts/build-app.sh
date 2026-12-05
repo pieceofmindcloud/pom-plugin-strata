@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Adds Strata's app to a built runtime: the web shell and its host server
-# (apps/host of the Strata source), and the portable Node.js it runs on.
+# (app/host of the Strata source), and the portable Node.js it runs on.
 #
 #   scripts/build-app.sh <Strata source> <runtime directory>
 #
@@ -17,9 +17,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "$root/strata.lock"
 src="${1:?usage: scripts/build-app.sh <Strata source> <runtime directory>}"
 out="${2:?usage: scripts/build-app.sh <Strata source> <runtime directory>}"
-host="$src/apps/host"
+host="$src/app/host"
+[[ -d "$host" ]] || host="$src/apps/host"   # the layout before Strata moved its app under app/
 [[ -f "$host/package.json" && -f "$host/server/index.mjs" ]] \
-  || { echo "build-app: $src has no apps/host: this Strata has no app, the runtime stays without it" >&2; exit 0; }
+  || { echo "build-app: $src has no app/host: this Strata has no app, the runtime stays without it" >&2; exit 0; }
 [[ -d "$out" ]] || { echo "build-app: no runtime at $out" >&2; exit 2; }
 
 echo "== app: Node.js ${NODE_VERSION}"

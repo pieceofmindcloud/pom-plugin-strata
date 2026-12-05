@@ -1,6 +1,6 @@
 """CPU tests of the bridge's session steps (save_turn, restore_for_prompt, apply_delta) against a fake service and a fake
 engine that keeps slots and files the way the Strata engine does.  The bridge imports Strata's server, so run with
-    cd runtime && PYTHONPATH=<Strata checkout> python3 -m unittest test_pom_bridge_sessions
+    cd runtime && PYTHONPATH=<Strata checkout>/terminal python3 -m unittest test_pom_bridge_sessions
 """
 
 import json
@@ -536,16 +536,10 @@ class SessionSaveSetting(unittest.TestCase):
         self.assertFalse(B.SESSIONS_ON)
 
     @unittest.skipIf(B is None, "needs the Strata checkout on PYTHONPATH")
-    def test_deepseek41_takes_the_vram_reserve_as_reserve_mib(self):
-        written = self.run_with({"model": "m", "arch": "deepseek41", "args": ["--pack", "p"],
-                                 "pom_settings": {"vram_reserve_mib": 500}})
-        self.assertNotIn("--vram-reserve-mib", written["args"])     # strata-dsv41 refuses it: unknown option
-        self.assertEqual(written["args"][written["args"].index("--reserve-mib") + 1], "500")
-        # Strata's rules keep the value in user_args too, which the server merges over args at every start: the merge
-        # must not bring the Qwen name back
-        merged = S.user_args.merge(written["args"], written.get("user_args") or [])
-        self.assertNotIn("--vram-reserve-mib", merged)
-        self.assertEqual(merged[merged.index("--reserve-mib") + 1], "500")
+    def test_inkling_gets_no_async_session_write(self):
+        written = self.run_with({"model": "m", "arch": "inkling2_loop", "args": ["--native", "m.gguf"],
+                                 "pom_settings": {"session_save": True}})
+        self.assertNotIn("--session-async-save", written["args"])     # strata-inkling has no such option
 
     @unittest.skipIf(B is None, "needs the Strata checkout on PYTHONPATH")
     def test_other_engines_keep_vram_reserve_mib(self):
@@ -556,7 +550,7 @@ class SessionSaveSetting(unittest.TestCase):
 
 class ClientConversation(unittest.TestCase):
     """A request with tools: the POM forwards the conversation as its client sent it, and the engine's own template
-    renders the tools (DeepSeek-V4.1 looped on the Qwen form the flattened prompt teaches)."""
+    renders the tools (a model looped on the Qwen form the flattened prompt teaches)."""
 
     svc = types.SimpleNamespace(anthropic_think_unasked=True)
 

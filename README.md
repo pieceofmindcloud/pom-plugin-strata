@@ -1,8 +1,8 @@
 # pom-plugin-strata
 
 POM plugin that serves **Qwen3.8-Flash-Next** (`qwen4exp`),
-**Qwen3.6-35B-A3B** (`qwen35moe`) and **DeepSeek-V4.1-Flash** (`deepseek41`)
-with the [Strata](https://github.com/Niko1221/Strata) engine (the fork in
+**Qwen4-35B-A3B** (`qwen4exp`, the q4_lite shape), **Qwen3.6-35B-A3B**
+(`qwen35moe`) and **Inkling-2-Mini** (`inkling2_loop`) with the [Strata](https://github.com/Niko1221/Strata) engine (the fork in
 `strata.lock`, which adds the stage split) instead of llama.cpp. A machine
 with the plugin publishes the `inference` service "Strata"; a deployment that
 picks that service runs the model on that machine's NVIDIA or AMD cards,
@@ -11,25 +11,24 @@ The plugin screen embeds Strata's own web app with its live GPU, speed and
 cache monitor.
 
 How the POM uses it is in [docs/README.md](docs/README.md) (also shown in the
-POM documentation screen). The ISTA-DAS Coder DeepSeek set keeps its Engram
-file beside its quant folder; put all five model shards in that folder and
-`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` beside it. Strata's newer Qwen4
-model shapes need separately compiled engines; this runtime only carries the
-Flash-Next geometry and does not run those shapes.
+POM documentation screen). The runtime carries three engine programs:
+`engine/strata` (Flash-Next and Qwen3.6), `engine/strata-q4-lite` (the same
+program compiled for Qwen4-35B-A3B's shape) and `engine/strata-inkling`
+(Inkling-2-Mini's own engine).
 
 ## Layout
 
 | Path | What it is |
 |---|---|
 | `src/lib.rs` | plugin ABI v1 entry point (`pom_strata_plugin_v1`) and the `query` operations |
-| `src/engine.rs` | manager thread: prepares the model (Strata's pack tool), starts and stops Strata's server, follows its readiness |
+| `src/engine.rs` | manager thread: prepares the model (Strata's pack tool, or `src/prepare.py` for Qwen4-35B-A3B and Inkling-2-Mini), starts and stops Strata's server, follows its readiness |
 | `src/runtime.rs` | where the Strata runtime lives: `STRATA_RUNTIME_DIR`, `build/runtime` of the source, or the pinned release asset |
 | `src/gguf.rs` | GGUF header reader: architecture, layer count, shards, the n-gram table's shard |
 | `src/proxy.rs` | loopback server behind the POM plugin proxy: Strata's web app and monitor with the API key added |
 | `runtime/pom_strata_server.py` | Strata's own server plus `POST /pom/generate`, the route the POM gateway uses |
 | `cmake/pom-static-cuda.cmake` | links Strata with the static cudart/cuBLAS/cuBLASLt, as the POM links llama.cpp |
 | `docker/` | the runtime build image (the POM's `nvidia/cuda:13.4.1-devel-ubuntu24.04`) and its script |
-| `strata.lock` | the Strata repository and commit, and the llama.cpp commit Strata pins |
+| `strata.lock` | the Strata repository and branch (the engine vendors its own ggml and gguf-py) |
 | `ui/`, `i18n/`, `docs/` | `pom-plugin-ui/v1` manifest, the Strata screen (status, and Strata's app while a model is served), catalogs and the guide |
 | `scripts/` | runtime build, UI build, library build and release packaging |
 
@@ -37,7 +36,7 @@ Flash-Next geometry and does not run those shapes.
 
 | Operation | Who | What |
 |---|---|---|
-| `host.services` | POM | the `inference` service, its state, `architectures: ["qwen4exp", "qwen35moe", "deepseek41"]` and the engine `settings` (`src/settings.rs`) |
+| `host.services` | POM | the `inference` service, its state, `architectures: ["qwen4exp", "qwen35moe", "inkling2_loop"]` and the engine `settings` (`src/settings.rs`) |
 | `engine.load` | the local POM node | loads a model: `model_path`, `model_label`, `n_ctx`, `max_sessions`, `kv`, `gpus`, `settings` (applied with Strata's `serve/runconfig.py` rules by the bridge) |
 | `engine.unload` | the local POM node | stops Strata and gives the GPU back |
 | `engine.status` | the local POM node | `idle`, `installing`, `preparing`, `loading`, `ready`, `stopping` or `error`, with `detail` and `n_ctx` |
@@ -125,14 +124,12 @@ verifies the runtime its GPUs need on first use.
   stage link of the Strata fork pinned in `strata.lock`, carried by the POM
   with its pieces in flight and hidden-state precision); a machine's slice
   runs on all its GPUs of one vendor.
-- **DeepSeek-V4.1-Flash** (`deepseek41`) runs on `engine/strata-dsv41`, from a
-  pack of its own (`tools/dsv41/pack_gguf.py`), whole or as POM slices. The only
-  valid cut of the published model is layer 20. It runs text only, without saved
-  sessions or the prefill/decode split. A DSpark drafter chosen on the deploy
-  screen is packed and turned on for the stage with the head; with no choice it
-  stays off. A prompt chunk of a split is
-  at most 512 rows, one at a time. **The split's output has not been compared
-  with the whole model's yet.**
+- **Qwen4-35B-A3B** and **Inkling-2-Mini** run as a whole model on one
+  machine (no slices, no prefill/decode split, no saved sessions for Inkling).
+  Qwen4-35B-A3B drafts by lookup only (Strata's MTP drafter for it is built
+  from the Qwen repository by Strata's setup, which this plugin does not run);
+  Inkling-2-Mini runs without its DFlash 2 drafter and without images.
+- DeepSeek-V4.1-Flash is no longer served: Strata removed its engine.
 - Linux x86_64 with NVIDIA cards of compute capability 7.5 or newer (CUDA) or
   wave32 AMD cards (HIP); Windows x86_64 with NVIDIA cards (CUDA); an Apple
   Silicon Mac (M1 or newer, macOS 15 or newer, Metal). The macOS and Windows

@@ -278,9 +278,14 @@ fn query_inner(state: &PluginState, request: &[u8]) -> Result<Value, String> {
         // an admin, or this machine's worker. Never a prompt (see `rpc.status`).
         "rpc.logs" => {
             if request["profile"] != "admin" && request["profile"] != "worker" {
-                return Ok(json!({"error": "only an admin or this machine's worker reads the engine log"}));
+                return Ok(
+                    json!({"error": "only an admin or this machine's worker reads the engine log"}),
+                );
             }
-            let lines = request["params"]["lines"].as_u64().unwrap_or(500).clamp(1, 2000) as usize;
+            let lines = request["params"]["lines"]
+                .as_u64()
+                .unwrap_or(500)
+                .clamp(1, 2000) as usize;
             Ok(json!({"lines": engine(state)?.log_tail(lines)}))
         }
         // The Tuning tab: this machine's calibrations, the loaded model's, a running calibration.
@@ -521,10 +526,18 @@ mod tests {
     #[test]
     fn the_engine_log_is_refused_to_a_visitor() {
         let state = offline_state();
-        let refused = query_json(&state, json!({"operation": "rpc.logs", "profile": "visitor", "params": {}})).unwrap();
+        let refused = query_json(
+            &state,
+            json!({"operation": "rpc.logs", "profile": "visitor", "params": {}}),
+        )
+        .unwrap();
         assert!(refused["error"].is_string());
         // An admin passes the profile check and reaches the engine, absent here.
-        assert!(query_json(&state, json!({"operation": "rpc.logs", "profile": "admin", "params": {}})).is_err());
+        assert!(query_json(
+            &state,
+            json!({"operation": "rpc.logs", "profile": "admin", "params": {}})
+        )
+        .is_err());
     }
 
     #[test]

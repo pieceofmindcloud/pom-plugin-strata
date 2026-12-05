@@ -200,6 +200,114 @@ fn all() -> Vec<Setting> {
                 ),
             )
         },
+        Setting {
+            min: Some(0.0),
+            ..setting(
+                "conversation_spill_mib",
+                "integer",
+                (
+                    "Parked conversations on disk (MiB)",
+                    "Disk the engine uses for parked conversations the RAM cannot hold, instead of dropping them (--conversation-spill-mib). Empty: the engine's cap (up to 32 GiB, a quarter of the free disk); 0: off. Qwen engines, whole-model machines only.",
+                ),
+                (
+                    "Conversas estacionadas em disco (MiB)",
+                    "Disco que o motor usa para as conversas estacionadas que não cabem na RAM, em vez de descartá-las (--conversation-spill-mib). Vazio: o limite do motor (até 32 GiB, um quarto do disco livre); 0: desligado. Motores Qwen, só em máquinas com o modelo inteiro.",
+                ),
+            )
+        },
+        setting(
+            "conversation_spill_persist",
+            "boolean",
+            (
+                "Keep parked conversations across restarts",
+                "The conversations parked on disk survive an engine restart or a reboot, for the same model and settings (--conversation-spill-persist). Qwen engines.",
+            ),
+            (
+                "Manter conversas estacionadas entre reinícios",
+                "As conversas estacionadas em disco sobrevivem a um reinício do motor ou da máquina, para o mesmo modelo e configurações (--conversation-spill-persist). Motores Qwen.",
+            ),
+        ),
+        Setting {
+            min: Some(0.0),
+            ..setting(
+                "ram_experts_gb",
+                "number",
+                (
+                    "Experts in RAM (GB)",
+                    "RAM for the experts that do not fit the cards (--ram-experts-gb); with less than the model needs, the rest is read from the SSD. Empty: the engine decides; 0: no RAM tier.",
+                ),
+                (
+                    "Experts na RAM (GB)",
+                    "RAM para os experts que não cabem nas placas (--ram-experts-gb); com menos do que o modelo precisa, o resto é lido do SSD. Vazio: o motor decide; 0: sem camada de RAM.",
+                ),
+            )
+        },
+        setting(
+            "ssd_experts",
+            "boolean",
+            (
+                "Experts from the SSD",
+                "Reads the experts that do not fit the cards from the SSD instead of holding them in RAM (--ssd-experts): runs on a machine with little RAM, slower.",
+            ),
+            (
+                "Experts do SSD",
+                "Lê do SSD os experts que não cabem nas placas em vez de mantê-los na RAM (--ssd-experts): roda numa máquina com pouca RAM, mais devagar.",
+            ),
+        ),
+        setting(
+            "deterministic",
+            "boolean",
+            (
+                "Deterministic answers",
+                "The same prompt and settings give the same answer: every expert missing from the card is computed on the GPU (--deterministic). Slower on a model that does not fit the card. Qwen engines.",
+            ),
+            (
+                "Respostas determinísticas",
+                "O mesmo prompt e as mesmas configurações dão a mesma resposta: todo expert que falta na placa é calculado na GPU (--deterministic). Mais lento num modelo que não cabe na placa. Motores Qwen.",
+            ),
+        ),
+        setting(
+            "qwen4_loop",
+            "boolean",
+            (
+                "Qwen4 Loop adapter",
+                "Qwen4-35B-A3B runs with Strata's Loop adapter (Qwen4-35B-A3B-Loop.safetensors) when that file lies beside the model: two passes of the looped core, better answers, slower. Empty or on: used when present; off: never.",
+            ),
+            (
+                "Adaptador Loop do Qwen4",
+                "O Qwen4-35B-A3B roda com o adaptador Loop do Strata (Qwen4-35B-A3B-Loop.safetensors) quando esse arquivo está ao lado do modelo: duas passadas do núcleo em loop, respostas melhores, mais lento. Vazio ou ligado: usado quando existe; desligado: nunca.",
+            ),
+        ),
+        Setting {
+            min: Some(0.0),
+            ..setting(
+                "slot_cache_mib",
+                "integer",
+                (
+                    "Inkling slot cache (MiB)",
+                    "Inkling-2-Mini: RAM that keeps a conversation the engine would overwrite (a title, a summary) and puts it back (empty or 0: off).",
+                ),
+                (
+                    "Cache de slots do Inkling (MiB)",
+                    "Inkling-2-Mini: RAM que guarda uma conversa que o motor sobrescreveria (um título, um resumo) e a devolve (vazio ou 0: desligado).",
+                ),
+            )
+        },
+        Setting {
+            min: Some(0.0),
+            ..setting(
+                "conversation_cache_gb",
+                "number",
+                (
+                    "Inkling conversation cache (GB)",
+                    "Inkling-2-Mini (NVIDIA): disk that keeps conversations across a slot overwrite or an engine restart (empty: 8; 0: off).",
+                ),
+                (
+                    "Cache de conversas do Inkling (GB)",
+                    "Inkling-2-Mini (NVIDIA): disco que guarda as conversas entre a sobrescrita de um slot ou um reinício do motor (vazio: 8; 0: desligado).",
+                ),
+            )
+        },
         setting(
             "aliases",
             "list",
@@ -307,11 +415,11 @@ mod tests {
     fn the_schema_names_every_key_once_with_both_languages() {
         let schema = schema();
         let entries = schema.as_array().unwrap();
-        assert_eq!(entries.len(), 21);
+        assert_eq!(entries.len(), 29);
         let mut keys: Vec<&str> = entries.iter().map(|e| e["key"].as_str().unwrap()).collect();
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 21);
+        assert_eq!(keys.len(), 29);
         for entry in entries {
             assert!(entry["label"]["en"].is_string() && entry["label"]["pt-BR"].is_string());
         }
