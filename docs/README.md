@@ -17,7 +17,10 @@ split.
 It also runs **Qwen4-35B-A3B** (GGUF architecture `qwen4exp`, Unsloth's two
 files: the second holds the PLE table) on the engine compiled for its shape,
 and **Inkling-2-Mini** (GGUF architecture `inkling2_loop`, one file) on its own
-engine. Both run as a whole model on one machine. The first load of Qwen4-35B-A3B
+engine. Inkling-2-Mini runs as a whole model on one machine; Qwen4-35B-A3B runs
+whole or split across machines as ranges of the whole model: every machine keeps
+both files, cuts its layers from the 40-layer trunk view, and the last stage
+carries the file's MTP block. The first load of Qwen4-35B-A3B
 writes its 40-layer trunk view and pack in the plugin directory (about as large
 as the first file, a few minutes); Inkling-2-Mini only needs its tokenizer.
 Qwen4-35B-A3B drafts by lookup; when Strata's Loop adapter

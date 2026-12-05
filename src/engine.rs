@@ -38,6 +38,8 @@ const PREPARE_SOURCE: &str = include_str!("prepare.py");
 const QWEN4_TRUNK: &str = "trunk40.gguf";
 const QWEN4_PROFILE: &str = "expert-profile-40x256.bin";
 /// The K/V formats Qwen4-35B-A3B's engine stores; int8 is Strata's default for it (docs/QWEN4_35B.md).
+/// The layers of Qwen4-35B-A3B's trunk: the stages of a split are cut from them.
+const QWEN4_TRUNK_LAYERS: u64 = 40;
 const QWEN4_KV: [&str; 5] = ["fp16", "int8", "fp8", "k8v4", "q4_0"];
 /// The Loop adapter Strata offers for Qwen4-35B-A3B: used when it lies beside the model's files.
 const QWEN4_LOOP_FILE: &str = "Qwen4-35B-A3B-Loop.safetensors";
@@ -555,11 +557,13 @@ impl Snapshot {
             // A POM slice of a model runs as one stage of a split across machines.
             "stages": true,
             // Only Flash-Next runs in slices: the POM offers Qwen3.6 as the whole model only (stage_architectures).
-            // Inkling-2-Mini and Qwen4-35B-A3B run on one machine (inspect refuses their slices and ranges).
+            // Inkling-2-Mini runs on one machine, and Qwen4-35B-A3B splits only as a range of the whole model (inspect
+            // refuses their slice files).
             "stage_architectures": gguf::STAGE_ARCHITECTURES,
             // The architectures whose stage it can also cut from the whole model (`range` in `engine.load`): the
             // machine keeps the whole file, no slice is written - Flash-Next with Strata's --stage-layers.
             // Qwen3.6 (strata-q36) cuts its stage from the whole file too (--stage-layers), one session, no drafts.
+            // Qwen4-35B-A3B's GGUF declares qwen4exp too: its range is cut from the trunk view (strata-q4-lite).
             "stage_ranges": [gguf::STRATA_ARCHITECTURE, gguf::QWEN36_ARCHITECTURE],
             // Where the POM offers a drafter file to choose: every family's drafts are the engine's own.
             "draft_architectures": [],
@@ -1348,14 +1352,32 @@ impl Manager {
                     "Qwen4-35B-A3B needs its second GGUF file, which holds the PLE table, beside the first".into(),
                 );
             };
-            let loop_adapter = qwen4_loop_adapter(&request);
+            // A stage of a split: the engine cuts its layers from the trunk view (--stage-layers). Only a stage
+            // with layer 0 or 1 reads the PLE table, an earlier stage runs the layers alone (no drafts, no
+            // conversation cache), and the Loop adapter runs on a whole model only.
+            let stage = model.stage.filter(|_| model.range);
+            let loop_adapter = qwen4_loop_adapter(&request).filter(|_| stage.is_none());
             if let Some(path) = &loop_adapter {
                 self.append_log(&format!(
                     "[pom] Qwen4-35B-A3B Loop adapter: {}",
                     path.display()
                 ));
             }
-            let args = qwen4_engine_args(&pack, &ple, &request, loop_adapter.as_deref());
+            if let Some(stage) = stage.filter(|stage| !stage.last()) {
+                let args = qwen4_stage_args(&pack, &ple, &request, stage);
+                return self.serve_stage(runtime, request, args, port, "engine/strata-q4-lite");
+            }
+            let mut args = qwen4_engine_args(&pack, &ple, &request, loop_adapter.as_deref(), stage);
+            if stage.is_some() {
+                let Some(prev) = request.link.as_ref().and_then(|link| link.prev_port) else {
+                    return self.fail(
+                        "the last stage of a split Qwen4-35B-A3B has no link to the earlier stage"
+                            .into(),
+                    );
+                };
+                args.push("--stage-prev".into());
+                args.push(format!("127.0.0.1:{prev}"));
+            }
             return self.start_server(
                 runtime,
                 request,
@@ -2118,10 +2140,22 @@ fn apply_range(model: &mut gguf::Model, start: u64, end: u64) -> Result<(), Stri
     }
     if model.architecture != gguf::STRATA_ARCHITECTURE
         && model.architecture != gguf::QWEN36_ARCHITECTURE
+        && model.architecture != gguf::QWEN4_LITE_ARCHITECTURE
     {
         return Err(
-            "Strata splits only Qwen3.8-Flash-Next and Qwen3.6-35B-A3B across machines".into(),
+            "Strata splits only Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Qwen4-35B-A3B across machines"
+                .into(),
         );
+    }
+    let mut end = end;
+    if model.architecture == gguf::QWEN4_LITE_ARCHITECTURE {
+        // The file holds the 40-layer trunk the engine runs and the MTP block (blk.40), which the last stage
+        // carries: the stages are cut from the trunk, so a range that ends on the MTP block ends on the trunk's last
+        // layer.
+        model.layers = model.layers.min(QWEN4_TRUNK_LAYERS);
+        if end == QWEN4_TRUNK_LAYERS && start < end {
+            end = QWEN4_TRUNK_LAYERS - 1;
+        }
     }
     if start > end || end >= model.layers {
         return Err(format!(
@@ -2181,11 +2215,13 @@ fn qwen4_loop_adapter(request: &LoadRequest) -> Option<PathBuf> {
 /// What `strata-q4-lite` takes for a Qwen4-35B-A3B GGUF (Strata's qwen4_family.gguf_engine_args): the pack and the
 /// trunk view the helper wrote, the PLE table read in place from the second file, the uniform expert profile, the
 /// K/V format and lookup drafting (the MTP drafter Strata builds from the Qwen repository is not fetched here).
-fn qwen4_engine_args(
+/// The model and memory options of Qwen4-35B-A3B, whole or one stage of a split: the trunk view and its pack, the
+/// stage's layers, the PLE table (read only by a stage that runs layer 0 or 1), the expert profile and the KV cache.
+fn qwen4_model_args(
     pack: &Path,
     ple: &Path,
     request: &LoadRequest,
-    loop_adapter: Option<&Path>,
+    stage: Option<gguf::Stage>,
 ) -> Vec<String> {
     let trunk = pack.join(QWEN4_TRUNK).display().to_string();
     let mut args = vec![
@@ -2195,9 +2231,17 @@ fn qwen4_engine_args(
         trunk.clone(),
         "--native-dense-gguf".into(),
         trunk,
-        "--ple-gguf".into(),
-        ple.display().to_string(),
-        "--expert-profile".into(),
+    ];
+    if let Some(stage) = stage {
+        args.push("--stage-layers".into());
+        args.push(format!("{}-{}", stage.start, stage.end));
+    }
+    if stage.is_none_or(|stage| stage.start <= 1) {
+        args.push("--ple-gguf".into());
+        args.push(ple.display().to_string());
+    }
+    args.extend([
+        "--expert-profile".to_string(),
         pack.join(QWEN4_PROFILE).display().to_string(),
         "--expert-cache".into(),
         "auto".into(),
@@ -2209,7 +2253,31 @@ fn qwen4_engine_args(
         } else {
             "int8".into()
         },
-    ];
+    ]);
+    args
+}
+
+/// An earlier stage of a split Qwen4-35B-A3B: its layers and the context, nothing about answering.
+fn qwen4_stage_args(
+    pack: &Path,
+    ple: &Path,
+    request: &LoadRequest,
+    stage: gguf::Stage,
+) -> Vec<String> {
+    let mut args = qwen4_model_args(pack, ple, request, Some(stage));
+    args.push("--max-context".into());
+    args.push(request.context.to_string());
+    args
+}
+
+fn qwen4_engine_args(
+    pack: &Path,
+    ple: &Path,
+    request: &LoadRequest,
+    loop_adapter: Option<&Path>,
+    stage: Option<gguf::Stage>,
+) -> Vec<String> {
+    let mut args = qwen4_model_args(pack, ple, request, stage);
     if let Some(path) = loop_adapter {
         args.extend([
             "--loop-adapter".to_string(),
@@ -2505,8 +2573,26 @@ mod tests {
         apply_range(&mut qwen36, 0, 23).unwrap();
         assert!(qwen36.range && qwen36.stage.unwrap().first() && !qwen36.stage.unwrap().last());
         assert!(apply_range(&mut whole(gguf::QWEN36_ARCHITECTURE), 30, 48).is_err());
-        // Qwen4-35B-A3B and Inkling-2-Mini run on one machine.
-        assert!(apply_range(&mut whole(gguf::QWEN4_LITE_ARCHITECTURE), 0, 19).is_err());
+        // Qwen4-35B-A3B splits its 40-layer trunk; the file's 41st block (MTP) goes with the last stage.
+        let mut qwen4 = whole(gguf::QWEN4_LITE_ARCHITECTURE);
+        qwen4.layers = 41;
+        apply_range(&mut qwen4, 0, 19).unwrap();
+        assert_eq!(
+            qwen4.stage,
+            Some(gguf::Stage {
+                start: 0,
+                end: 19,
+                total: 40
+            })
+        );
+        let mut qwen4 = whole(gguf::QWEN4_LITE_ARCHITECTURE);
+        qwen4.layers = 41;
+        apply_range(&mut qwen4, 20, 40).unwrap();
+        assert_eq!(
+            qwen4.stage.map(|stage| (stage.end, stage.last())),
+            Some((39, true))
+        );
+        // Inkling-2-Mini runs on one machine.
         assert!(apply_range(&mut whole(gguf::INKLING_ARCHITECTURE), 0, 11).is_err());
         let mut slice = whole(gguf::STRATA_ARCHITECTURE);
         slice.stage = Some(gguf::Stage {
@@ -2637,7 +2723,13 @@ mod tests {
             "settings": {"kv_cache": "k8v4"}
         }))
         .unwrap();
-        let args = qwen4_engine_args(Path::new("/p"), Path::new("/m/b.gguf"), &request, None);
+        let args = qwen4_engine_args(
+            Path::new("/p"),
+            Path::new("/m/b.gguf"),
+            &request,
+            None,
+            None,
+        );
         let at = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(at("--native"), "/p/trunk40.gguf");
         assert_eq!(at("--native-dense-gguf"), "/p/trunk40.gguf");
@@ -2648,7 +2740,13 @@ mod tests {
         assert_eq!(at("--kv-resident"), KV_RESIDENT);
         assert!(!args.contains(&"--loop-adapter".to_string()));
         request.kv = "turbo".into();
-        let args = qwen4_engine_args(Path::new("/p"), Path::new("/m/b.gguf"), &request, None);
+        let args = qwen4_engine_args(
+            Path::new("/p"),
+            Path::new("/m/b.gguf"),
+            &request,
+            None,
+            None,
+        );
         assert_eq!(
             args[args.iter().position(|a| a == "--kv").unwrap() + 1],
             "int8"
@@ -2663,6 +2761,7 @@ mod tests {
             Path::new("/m/b.gguf"),
             &request,
             Some(&adapter),
+            None,
         );
         assert!(args
             .windows(2)
@@ -2670,6 +2769,41 @@ mod tests {
         request.options.qwen4_loop = false;
         assert_eq!(qwen4_loop_adapter(&request), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_qwen4_stage_cuts_its_layers_and_reads_the_ple_table_only_at_the_start() {
+        let request = LoadRequest::from_json(&json!({"model_path": abs("/m/a.gguf")})).unwrap();
+        let first = gguf::Stage {
+            start: 0,
+            end: 19,
+            total: 40,
+        };
+        let args = qwen4_stage_args(Path::new("/p"), Path::new("/m/b.gguf"), &request, first);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--stage-layers" && w[1] == "0-19"));
+        assert!(args.iter().any(|a| a == "--ple-gguf"));
+        assert!(!args
+            .iter()
+            .any(|a| a == "--spec" || a == "--conversation-cache-mib"));
+        let last = gguf::Stage {
+            start: 20,
+            end: 39,
+            total: 40,
+        };
+        let args = qwen4_engine_args(
+            Path::new("/p"),
+            Path::new("/m/b.gguf"),
+            &request,
+            None,
+            Some(last),
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--stage-layers" && w[1] == "20-39"));
+        assert!(!args.iter().any(|a| a == "--ple-gguf"));
+        assert!(args.iter().any(|a| a == "--spec"));
     }
 
     #[test]

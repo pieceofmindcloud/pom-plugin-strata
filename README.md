@@ -124,8 +124,11 @@ verifies the runtime its GPUs need on first use.
   stage link of the Strata fork pinned in `strata.lock`, carried by the POM
   with its pieces in flight and hidden-state precision); a machine's slice
   runs on all its GPUs of one vendor.
-- **Qwen4-35B-A3B** and **Inkling-2-Mini** run as a whole model on one
-  machine (no slices, no prefill/decode split, no saved sessions for Inkling).
+- **Inkling-2-Mini** runs as a whole model on one machine (no slices, no
+  prefill/decode split, no saved sessions). **Qwen4-35B-A3B** runs whole or
+  split across machines as ranges of the whole model (each machine keeps both
+  files and cuts its layers from the 40-layer trunk view; no slice files, no
+  prefill/decode split, the Loop adapter only on a whole model).
   Qwen4-35B-A3B drafts by lookup only (Strata's MTP drafter for it is built
   from the Qwen repository by Strata's setup, which this plugin does not run);
   Inkling-2-Mini runs without its DFlash 2 drafter and without images.
