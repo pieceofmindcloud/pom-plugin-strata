@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs inside docker/runtime-hip.Dockerfile. Inputs: /src (the Strata source at
-# the locked commit, with third_party/llama.cpp), /plugin (this repository, read
+# the locked commit: engine/ with its vendored ggml and gguf-py, terminal/), /plugin (this repository, read
 # only). Output: /out/runtime-hip, the directory the plugin runs Strata from on
 # AMD cards: the engine, its ROCm libraries in lib/ (the node has none), the
 # server, the tools and their Python packages.
@@ -16,7 +16,7 @@ work="${WORK_DIR:-/work}"
 archs="${HIP_ARCHITECTURES:?HIP_ARCHITECTURES is required}"
 jobs="${BUILD_JOBS:-$(nproc)}"
 rocm="${ROCM_PATH:-/opt/rocm}"
-build="$work/build-hip"
+build="$work/build-engine-hip"
 out="${OUT_DIR:-/out}/runtime-hip"
 
 # ccache, kept in the mounted work cache (CI restores it between runs): a rebuild compiles only what changed.
@@ -40,24 +40,38 @@ bitcode="$rocm/amdgcn/bitcode"
 [[ -d "$bitcode" ]] || bitcode="$rocm/lib/llvm/amdgcn/bitcode"
 
 echo "== engine: ROCm $(cat "$rocm/.info/version" 2>/dev/null || echo '?'), archs $archs"
-cmake -G Ninja "${launcher[@]}" -S "$src" -B "$build" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON \
-  -DSTRATA_ENABLE_CUDA=OFF \
-  -DSTRATA_BUILD_TESTS=OFF \
-  -DSTRATA_PREFILL_MMQ=ON \
-  -DSTRATA_Q6K_EXPERTS=ON \
-  -DSTRATA_MMQ_KQUANTS=ON \
-  -DSTRATA_BUILD_DSV41=ON \
-  -DCMAKE_HIP_ARCHITECTURES="$archs" \
-  -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang++" \
-  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$rocm" \
-  -DCMAKE_HIP_FLAGS="--rocm-path=$rocm --rocm-device-lib-path=$bitcode" \
-  -DCMAKE_PREFIX_PATH="$rocm"
-# Strata vendors ggml with the trellis kernels; llama.cpp is used for vision and gguf-py.
-cmake --build "$build" --target strata strata-dsv41 -j "$jobs"
+common=(-DCMAKE_BUILD_TYPE=Release
+  -DSTRATA_ENABLE_HIP=ON
+  -DSTRATA_ENABLE_CUDA=OFF
+  -DSTRATA_BUILD_TESTS=OFF
+  -DSTRATA_Q6K_EXPERTS=ON
+  -DSTRATA_PORTABLE=ON
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+  -DCMAKE_HIP_ARCHITECTURES="$archs"
+  -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang++"
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$rocm"
+  -DCMAKE_HIP_FLAGS="--rocm-path=$rocm --rocm-device-lib-path=$bitcode -fPIC"
+  -DCMAKE_PREFIX_PATH="$rocm")
+# The default geometry (Qwen3.8-Flash-Next and Qwen3.6-35B-A3B) and strata-inkling, Inkling-2-Mini's own program.
+cmake -G Ninja "${launcher[@]}" -S "$src/engine" -B "$build" "${common[@]}" -DSTRATA_BUILD_INKLING=ON
+cmake --build "$build" --target strata -j "$jobs"
 install -m 0755 "$build/strata" "$out.tmp/engine/strata"
-install -m 0755 "$build/strata-dsv41" "$out.tmp/engine/strata-dsv41"
+engines=("$out.tmp/engine/strata")
+# Strata's own Linux HIP packages carry no strata-inkling: a HIP runtime without it still runs the other families
+# (the plugin says so when an Inkling-2-Mini load finds no engine).
+if cmake --build "$build" --target strata-inkling -j "$jobs"; then
+  inkling="$(find "$build" -type f -name strata-inkling -perm -u+x | head -n 1)"
+  install -m 0755 "$inkling" "$out.tmp/engine/strata-inkling"
+  engines+=("$out.tmp/engine/strata-inkling")
+else
+  echo "== strata-inkling did not build for HIP: the runtime goes without it" >&2
+fi
+# Qwen4-35B-A3B: the same program compiled for the q4_lite shape (strata-q4-lite).
+cmake -G Ninja "${launcher[@]}" -S "$src/engine" -B "$build-q4lite" "${common[@]}" \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_INKLING=OFF
+cmake --build "$build-q4lite" --target strata -j "$jobs"
+install -m 0755 "$build-q4lite/strata" "$out.tmp/engine/strata-q4-lite"
+engines+=("$out.tmp/engine/strata-q4-lite")
 
 # THE ROCm LIBRARIES THE ENGINE LOADS: every shared library ldd resolves, and
 # the ones HIP opens itself (the code object manager, libamd_comgr), with all
@@ -76,8 +90,8 @@ copy_deps() {   # the libraries $1 needs that lib/ does not have yet; prints the
     fi
   done
 }
-pending="$(copy_deps "$out.tmp/engine/strata")"
-pending+=$'\n'"$(copy_deps "$out.tmp/engine/strata-dsv41")"
+pending=""
+for engine in "${engines[@]}"; do pending+=$'\n'"$(copy_deps "$engine")"; done
 for opened in libamd_comgr.so.3 libamd_comgr.so.2; do
   found="$(find -L "$rocm/lib" -maxdepth 1 -name "$opened" | head -1)"
   if [[ -n "$found" ]]; then
@@ -113,40 +127,40 @@ for lib in rocblas hipblaslt; do
     fi
   done
 done
-if LD_LIBRARY_PATH="$out.tmp/lib" ldd "$out.tmp/engine/strata" "$out.tmp/engine/strata-dsv41" | grep 'not found'; then
+if LD_LIBRARY_PATH="$out.tmp/lib" ldd "${engines[@]}" | grep 'not found'; then
   echo "the engine has unresolved libraries" >&2
   exit 1
 fi
 echo "   $(du -sh "$out.tmp/lib" | cut -f1) in lib/"
 
-# The vision encoder (llama.cpp's mtmd at the engine's pinned commit) runs on the CPU: the plugin reads images there,
+# The vision encoder (Strata's own tower) runs on the CPU: the plugin reads images there,
 # so the model keeps the whole card (engine.rs, the config's vision section). Portable: AVX2 baseline, no OpenMP.
 echo "== vision encoder"
-cmake -G Ninja "${launcher[@]}" -S "$src/tools/vision" -B "$work/build-vision-hip" \
+cmake -G Ninja "${launcher[@]}" -S "$src/terminal/tools/vision" -B "$work/build-vision-own-hip" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_DIR="$src/third_party/llama.cpp" \
   -DSTRATA_PORTABLE=ON \
   -DSTRATA_VISION_CUDA=OFF
-cmake --build "$work/build-vision-hip" --target strata-vision -j "$jobs"
-install -m 0755 "$work/build-vision-hip/bin/strata-vision" "$out.tmp/engine/strata-vision"
+cmake --build "$work/build-vision-own-hip" --target strata-vision -j "$jobs"
+vision="$(find "$work/build-vision-own-hip" -type f -name strata-vision -perm -u+x | head -n 1)"
+install -m 0755 "$vision" "$out.tmp/engine/strata-vision"
 if ldd "$out.tmp/engine/strata-vision" | grep 'not found' ; then
   echo "the vision encoder has unresolved libraries" >&2
   exit 1
 fi
 
 echo "== server and tools"
-cp -a "$src/serve" "$src/tools" "$src/data" "$src/LICENSE" "$out.tmp/strata/"
-# the packages the server imports from the source root (strata_control, strata_cli), where the source has them
-for pkg in strata_control strata_cli; do [[ ! -d "$src/$pkg" ]] || cp -a "$src/$pkg" "$out.tmp/strata/"; done
-mkdir -p "$out.tmp/strata/third_party/llama.cpp"
-cp -a "$src/third_party/llama.cpp/gguf-py" "$out.tmp/strata/third_party/llama.cpp/"
+# Strata's terminal is the runtime's strata/ folder; the tools find the vendored gguf-py in strata/third_party.
+cp -a "$src/terminal/serve" "$src/terminal/tools" "$src/terminal/data" "$src/LICENSE" "$out.tmp/strata/"
+for pkg in strata_control strata_cli; do [[ ! -d "$src/terminal/$pkg" ]] || cp -a "$src/terminal/$pkg" "$out.tmp/strata/"; done
+mkdir -p "$out.tmp/strata/third_party"
+cp -a "$src/engine/third_party/strata-gguf-py" "$out.tmp/strata/third_party/"
 find "$out.tmp/strata" -name '__pycache__' -prune -exec rm -rf {} +
 find "$out.tmp/strata/serve" "$out.tmp/strata/strata_control" "$out.tmp/strata/strata_cli" -name 'test_*.py' -delete 2>/dev/null || true
 install -m 0644 "$plugin/runtime/pom_strata_server.py" "$out.tmp/pom_strata_server.py"
 install -m 0644 "$plugin/runtime/pom_sessions.py" "$out.tmp/pom_sessions.py"
 
 echo "== python packages (for $(python3 --version))"
-grep -vE '^\s*(#|$)|^(cmake|ninja)==' "$src/requirements.txt" > "$work/requirements.txt"
+grep -vE '^\s*(#|$)|^(cmake|ninja)==' "$src/terminal/requirements.txt" > "$work/requirements.txt"
 "${PYTHON:-python3}" -m pip install --quiet --no-cache-dir --break-system-packages \
   --only-binary=:all: --target "$out.tmp/pylib" -r "$work/requirements.txt"
 

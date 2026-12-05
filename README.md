@@ -132,6 +132,9 @@ verifies the runtime its GPUs need on first use.
   Qwen4-35B-A3B drafts by lookup only (Strata's MTP drafter for it is built
   from the Qwen repository by Strata's setup, which this plugin does not run);
   Inkling-2-Mini runs without its DFlash 2 drafter and without images.
+- The AMD (HIP) runtime carries `strata` and `strata-q4-lite` but no
+  `strata-inkling` (its HIP objects do not link into the program; Strata's own
+  Linux HIP packages leave it out too): Inkling-2-Mini runs on NVIDIA cards.
 - DeepSeek-V4.1-Flash is no longer served: Strata removed its engine.
 - Linux x86_64 with NVIDIA cards of compute capability 7.5 or newer (CUDA) or
   wave32 AMD cards (HIP); Windows x86_64 with NVIDIA cards (CUDA); an Apple
