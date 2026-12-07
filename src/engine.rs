@@ -2731,10 +2731,12 @@ mod tests {
             None,
         );
         let at = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
-        assert_eq!(at("--native"), "/p/trunk40.gguf");
-        assert_eq!(at("--native-dense-gguf"), "/p/trunk40.gguf");
+        // the pack folder is joined with the platform's separator (`\` on Windows)
+        let pack = |name: &str| Path::new("/p").join(name).display().to_string();
+        assert_eq!(at("--native"), pack("trunk40.gguf"));
+        assert_eq!(at("--native-dense-gguf"), pack("trunk40.gguf"));
         assert_eq!(at("--ple-gguf"), "/m/b.gguf");
-        assert_eq!(at("--expert-profile"), "/p/expert-profile-40x256.bin");
+        assert_eq!(at("--expert-profile"), pack("expert-profile-40x256.bin"));
         assert_eq!(at("--kv"), "k8v4");
         assert_eq!(at("--max-context"), "131072");
         assert_eq!(at("--kv-resident"), KV_RESIDENT);
