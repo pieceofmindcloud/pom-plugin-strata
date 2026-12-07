@@ -49,7 +49,8 @@ class FakeEngine:
     def slot_held(self):
         return self.svc.slot_held
 
-    def pick_slot(self, prompt):
+    def pick_slot(self, prompt, patience_until=None):
+        self.patience = patience_until
         return self.svc.pick_slot(prompt)
 
     def session_file(self, action, path, slot=None, ids=None, in_turn=False):
@@ -479,6 +480,13 @@ class DeferredSaves(unittest.TestCase):
             self.assertTrue(B.save_deferred(svc))
         self.assertEqual(seen, [True])
         self.assertFalse(B.session_pending(svc, "conv"))
+
+    def test_the_guard_passes_the_engines_own_arguments_through(self):
+        # the engine calls pick_slot(prompt, patience_until=...); a guard that refused it failed every batched turn
+        svc = FakeService()
+        B.guard_pick(svc.engine)
+        self.assertEqual(svc.engine.pick_slot([1, 2], patience_until=12.5), 0)
+        self.assertEqual(svc.engine.patience, 12.5)
 
     def test_without_a_batch_engine_nothing_is_deferred(self):
         svc = types.SimpleNamespace(engine=None)

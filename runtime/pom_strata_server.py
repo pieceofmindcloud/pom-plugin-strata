@@ -304,7 +304,9 @@ def guard_pick(engine) -> None:
         return
     original = engine.pick_slot
 
-    def pick_slot(prompt: list[int]) -> int | None:
+    def pick_slot(prompt: list[int], *args, **kwargs) -> int | None:
+        # the engine's own arguments (patience_until, ...) pass through unchanged: an engine newer than this guard
+        # added them, and a wrapper that refused them failed every batched turn with a TypeError
         marked = []
         for slot, (_, _, held, _) in deferred_saves.items():
             if engine.slot_busy[slot]:
@@ -314,7 +316,7 @@ def guard_pick(engine) -> None:
             engine.slot_busy[slot] = True
             marked.append(slot)
         try:
-            slot = original(prompt)
+            slot = original(prompt, *args, **kwargs)
             if slot is None:
                 # no slot is free but some only wait for a save: a turn waiting here outranks a cache. The oldest
                 # save a decode machine does not wait for gives its slot up (the conversation's next turn re-reads
@@ -324,7 +326,7 @@ def guard_pick(engine) -> None:
                     taken = min(spare, key=lambda s: deferred_saves[s][3])
                     engine.slot_busy[taken] = False
                     marked.remove(taken)
-                    slot = original(prompt)
+                    slot = original(prompt, *args, **kwargs)
                     if slot is not None and slot != taken:
                         engine.slot_busy[taken] = True
                         marked.append(taken)
