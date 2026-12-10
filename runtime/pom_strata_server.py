@@ -8,6 +8,15 @@ added, without editing Strata's sources:
     {"prompt": "...", "chat_template": true, "thinking": true,
      "max_tokens": 512, "stop": ["..."], "temperature": 0.7, ...}
 
+    POST /pom/route/turn
+    {"model": "...", "messages": [...], "max_tokens": 16,
+     "listen_threshold": 0.3, "listen_prefix": "<"}
+
+The micro-turn route uses Strata's OpenAI chat path with thinking off, greedy
+sampling and 20 first-position alternatives. It can retry once with listen
+candidates banned through `logit_bias`; unsupported engine capabilities return
+an error rather than pretending the ban happened.
+
 `thinking_default: true` says the client chose no thinking level: the engine's own
 "reasoning_effort" then decides (none turns the thinking off, another level is the
 template's effort) instead of `thinking`.
@@ -66,6 +75,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 import threading
@@ -833,6 +843,198 @@ def raw_ids(svc, prompt: str, max_tokens: int) -> tuple[list[int], int]:
     return ids, fit_budget(max_tokens, room)
 
 
+class TurnRouteError(Exception):
+    """An input or capability error with the HTTP status for /pom/route/turn."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def checked_turn_request(req: dict, svc) -> tuple[str, list[dict], int, list[str], str, float | None]:
+    """Validate the shared micro-turn JSON shape and prepare its chat history."""
+    model = req.get("model")
+    if not isinstance(model, str) or not model.strip() or len(model) > 512:
+        raise TurnRouteError(400, "model must be a non-empty string of at most 512 bytes")
+    model_error = getattr(svc, "check_model", lambda _req: None)({"model": model})
+    if model_error is not None:
+        raise TurnRouteError(404, model_error["message"])
+
+    if ("messages" in req) == ("prompt" in req):
+        raise TurnRouteError(400, "send either messages or prompt, not both")
+    if "prompt" in req:
+        prompt = req.get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            raise TurnRouteError(400, "prompt must be a non-empty string")
+        messages = [{"role": "user", "content": prompt}]
+    else:
+        messages = req.get("messages")
+        if not isinstance(messages, list) or not 1 <= len(messages) <= 512:
+            raise TurnRouteError(400, "messages must contain 1 to 512 entries")
+        checked = []
+        for i, message in enumerate(messages):
+            if not isinstance(message, dict) or message.get("role") not in ("system", "user", "assistant"):
+                raise TurnRouteError(400, f"messages[{i}].role must be system, user or assistant")
+            if not isinstance(message.get("content"), str):
+                raise TurnRouteError(400, f"messages[{i}].content must be a string")
+            checked.append({"role": message["role"], "content": message["content"]})
+        messages = checked
+
+    max_tokens = req.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = 16
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 256:
+        raise TurnRouteError(400, "max_tokens must be an integer from 1 to 256")
+    stop = req.get("stop", [])
+    if not isinstance(stop, list) or len(stop) > 16 or any(not isinstance(s, str) or len(s) > 256 for s in stop):
+        raise TurnRouteError(400, "stop must contain at most 16 strings of at most 256 characters")
+    session_id = req.get("session_id")
+    if session_id is not None and (not isinstance(session_id, str) or not session_id or len(session_id) > 256):
+        raise TurnRouteError(400, "session_id must be a non-empty string of at most 256 characters")
+    threshold = req.get("listen_threshold")
+    if threshold is not None:
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) \
+                or not 0 <= threshold <= 1:
+            raise TurnRouteError(400, "listen_threshold must be between 0 and 1")
+        threshold = float(threshold)
+    prefix = req.get("listen_prefix", "<")
+    if not isinstance(prefix, str) or not prefix or len(prefix) > 32:
+        raise TurnRouteError(400, "listen_prefix must be a non-empty string of at most 32 characters")
+    return model, messages, max_tokens, stop, prefix, threshold
+
+
+def turn_top(response: dict) -> tuple[str, list[dict]]:
+    """The first generated token's top alternatives."""
+    try:
+        text = response["choices"][0]["message"]["content"]
+        positions = response["choices"][0]["logprobs"]["content"]
+        entries = positions[0]["top_logprobs"]
+    except (KeyError, IndexError, TypeError):
+        raise TurnRouteError(502, "the engine did not return first-position top_logprobs") from None
+    if not isinstance(text, str):
+        raise TurnRouteError(502, "the engine returned no assistant text")
+    if not isinstance(entries, list):
+        raise TurnRouteError(502, "the engine did not return first-position top_logprobs")
+    if not entries:
+        raise TurnRouteError(502, "the engine returned no first-position top_logprobs entries")
+    top = []
+    for item in entries:
+        if not isinstance(item, dict):
+            raise TurnRouteError(502, "the engine returned an invalid top_logprobs entry")
+        token, logprob = item.get("token"), item.get("logprob")
+        if not isinstance(token, str) or isinstance(logprob, bool) or not isinstance(logprob, (int, float)) \
+                or not math.isfinite(logprob):
+            raise TurnRouteError(502, "the engine returned an invalid top_logprobs entry")
+        top.append({"token": token, "logprob": float(logprob)})
+    return text, top
+
+
+def listen_probability(top: list[dict], prefix: str) -> float:
+    """Sum the probability of first-position alternatives whose token starts exactly with prefix."""
+    return sum(math.exp(item["logprob"]) for item in top if item["token"].startswith(prefix))
+
+
+def listen_token_ids(svc, top: list[dict], prefix: str) -> set[int]:
+    """Tokenize the prefix-matching alternative text for Strata's generation-time logit bias."""
+    ids: set[int] = set()
+    for item in top:
+        token = item["token"]
+        if token.startswith(prefix):
+            try:
+                encoded = svc.tok.encode(token, parse_special=True)
+            except TypeError:
+                encoded = svc.tok.encode(token)
+            ids.update(x for x in encoded if isinstance(x, int) and not isinstance(x, bool) and x >= 0)
+    return ids
+
+
+def turn_attempt(handler, svc, model: str, messages: list[dict], max_tokens: int, stop: list[str],
+                 cancel: threading.Event, banned: set[int] | None = None) -> dict:
+    """Run one greedy Chat Completions generation through Strata's native parser and logprob path."""
+    request = {"model": model, "messages": messages, "stream": False, "max_tokens": max_tokens,
+               "temperature": 0, "logprobs": True, "top_logprobs": 20,
+               "reasoning_budget_tokens": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    if stop:
+        request["stop"] = stop
+    if banned:
+        request["logit_bias"] = {str(token_id): -100 for token_id in sorted(banned)}
+    parsed_messages, tools, kwargs = S.openai_to_messages(request)
+    if tools:
+        raise TurnRouteError(400, "micro-turn messages do not accept tools")
+    kwargs = {**kwargs, "enable_thinking": False}
+    S.stop_strings(request)
+    S.check_request_sampling(request)
+    S.refuse_for_split(svc.engine, request)
+    # The route consumes logprobs only for position zero. Strata's batched engine emits those for the admission
+    # token, although it does not provide logprobs for later batched tokens; OpenAI's general API therefore applies
+    # a stricter max_tokens=1 rule that is unnecessary for this route.
+    if banned:
+        try:
+            S.bias_api.validate_request(request, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
+        except ValueError as e:
+            raise TurnRouteError(422, f"listen retry unavailable: {e}") from None
+    try:
+        ids, thinking, max_new = svc.prepare(parsed_messages, None, kwargs, max_tokens,
+                                               req=request, cancel=cancel)
+        if thinking:
+            raise TurnRouteError(422, "this model's chat template did not disable thinking")
+        chunks = handler._capture(S.openai_chunks(svc, request, ids, thinking, None, max_new, cancel), "openai")
+        return S.openai_collect(chunks)
+    except TurnRouteError:
+        raise
+    except ValueError as e:
+        raise TurnRouteError(400, str(e)) from None
+
+
+def run_turn(handler, svc, req: dict) -> dict:
+    """Execute the micro-turn, retrying at most once with listen candidates banned."""
+    model, messages, max_tokens, stop, prefix, threshold = checked_turn_request(req, svc)
+    started = time.monotonic()
+    reserved = svc.reserve_inference()
+    if reserved is None:
+        raise TurnRouteError(503, "the engine is draining")
+    if not reserved:
+        raise TurnRouteError(429, "the engine's inference admission limit is full")
+    try:
+        svc.load()
+        cancel = threading.Event()
+        handler._watch_client(cancel)
+        handler.record = svc.begin_request("/pom/route/turn", req)
+        # Strata has no request-level session_id selector. The engine's native prompt cache matches the growing
+        # append-only message history by token prefix; the accepted session_id is therefore advisory only.
+        first = turn_attempt(handler, svc, model, messages, max_tokens, stop, cancel)
+        text, top = turn_top(first)
+        p_listen = listen_probability(top, prefix)
+        responses = [first]
+        if threshold is not None and text.startswith(prefix) and p_listen < threshold:
+            banned = listen_token_ids(svc, top, prefix)
+            if not banned:
+                raise TurnRouteError(422, "the engine returned no token IDs for listen candidates")
+            responses.append(turn_attempt(handler, svc, model, messages, max_tokens, stop, cancel, banned))
+            text = responses[-1].get("choices", [{}])[0].get("message", {}).get("content")
+            if not isinstance(text, str):
+                raise TurnRouteError(502, "the engine returned no assistant text after the listen retry")
+
+        prompt_tokens = cached_tokens = completion_tokens = prompt_ms = decode_ms = 0.0
+        for response in responses:
+            usage = response.get("usage") or {}
+            prompt_tokens += usage.get("prompt_tokens", 0) or 0
+            completion_tokens += usage.get("completion_tokens", 0) or 0
+            cached_tokens += (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
+            timings = response.get("timings") or {}
+            prompt_ms += timings.get("prompt_ms", 0) or 0
+            decode_ms += timings.get("predicted_ms", timings.get("decode_ms", 0)) or 0
+        prompt_tokens, cached_tokens, completion_tokens = map(int, (prompt_tokens, cached_tokens, completion_tokens))
+        return {"text": text, "listen": text.startswith(prefix), "p_listen": p_listen,
+                "attempts": len(responses), "top": top, "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens, "completion_tokens": completion_tokens,
+                "timings": {"total_ms": round((time.monotonic() - started) * 1000, 1),
+                            "prompt_ms": round(prompt_ms, 1), "decode_ms": round(decode_ms, 1)},
+                "x_pom": {"usage": {"tokens": prompt_tokens + completion_tokens}}}
+    finally:
+        svc.release_inference()
+
+
 def make_handler(original):
     def factory(svc):
         base = original(svc)
@@ -892,7 +1094,8 @@ def make_handler(original):
                 self._json(405, {"error": "PUT is for /pom/session/file"})
 
             def do_POST(self):
-                if self.path.split("?")[0].rstrip("/") == "/pom/session":
+                path = self.path.split("?")[0].rstrip("/")
+                if path == "/pom/session":
                     if self._authorized() and not self._sessions_off():
                         try:
                             req = json.loads(self._body() or b"{}")
@@ -903,7 +1106,36 @@ def make_handler(original):
                         except ValueError as e:
                             self._json(400, {"error": str(e)})
                     return
-                if self.path.split("?")[0].rstrip("/") != "/pom/generate":
+                if path == "/pom/route/turn":
+                    if not self._authorized():
+                        return
+                    try:
+                        req = json.loads(self._body() or b"{}")
+                        if not isinstance(req, dict):
+                            raise ValueError("send a JSON object")
+                        with in_flight():
+                            self._pom_turn(req)
+                    except S.BadBody as e:
+                        self._json(e.status, {"error": str(e)})
+                    except ValueError as e:
+                        self._json(400, {"error": str(e)})
+                    except S.QueueWaitExpired as e:
+                        self._json(429, {"error": str(e)})
+                    except S.ModelBusy as e:
+                        self._json(409, {"error": str(e)})
+                    except (S.GpuBusy, S.EngineStarting, S.EngineDied, S.EngineStuck, S.EngineNonFinite) as e:
+                        self._json(503, {"error": str(e)})
+                    finally:
+                        svc.drop_embeddings()
+                        if self.watch_done is not None:
+                            self.watch_done.set()
+                        if self.record is not None:
+                            with svc.status_lock:
+                                self.record["finished_at"] = S.time.time()
+                                self.record["state"] = "error" if self.record.get("error") else self.record.get("outcome", "completed")
+                            svc.request_trace.record = None
+                    return
+                if path != "/pom/generate":
                     return super().do_POST()
                 if not self._authorized():
                     return
@@ -932,6 +1164,18 @@ def make_handler(original):
                             record["state"] = "error" if record.get("error") else record.get("outcome",
                                                                                                "completed")
                         svc.request_trace.record = None
+
+            def _pom_turn(self, req: dict) -> None:
+                """One JSON micro-turn for the POM engine route, with errors in its declared shape."""
+                self.record = None
+                try:
+                    answer = run_turn(self, svc, req)
+                except TurnRouteError as e:
+                    if self.record is not None:
+                        self.record["error"] = {"message": str(e)}
+                    self._json(e.status, {"error": str(e)})
+                    return
+                self._json(200, answer)
 
             def _file_query(self) -> tuple[str, str]:
                 query = parse_qs(urlparse(self.path).query)

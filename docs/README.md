@@ -50,6 +50,37 @@ its DFlash 2 drafter and without images.
    to Strata, which streams the tokens back.
 6. **Undeploy** stops Strata and gives the GPU and the RAM back.
 
+### Experimental micro-turn engine route
+
+The Strata inference service declares `turn` for experimental low-latency
+voice loops. The POM's engine-route API is
+`POST /v1/engines/strata/turn`; the node forwards the JSON to the bridge at
+`POST /pom/route/turn`. Supply the served `model` and either `messages` or a
+raw `prompt` (wrapped as one user message). Optional fields are `max_tokens`
+(default 16, maximum 256), `stop`, `session_id`, `listen_threshold` and
+`listen_prefix` (default `<`).
+
+The route always samples greedily, requests 20 top alternatives for the first
+generated token, and disables thinking. It reports the text, whether the final
+text begins with the prefix, the prefix probability in the original first-token
+distribution, attempts, top alternatives, token usage and timing. If the first
+reply begins with the prefix and its summed probability is below the supplied
+threshold, the bridge tokenizes those prefix-matching candidates and makes one
+retry with a -100 `logit_bias`. An engine lacking logprobs or bias support
+returns a clear error; the route never claims a retry happened when no ban was
+applied. The route needs logprobs only for the first generated position, which
+Strata's batch-slot path emits for the admission token; later token logprobs are
+not part of this response.
+
+Strata does not expose a request-level `session_id` slot selector. The full,
+append-only history lets its native prompt cache reuse the common token prefix;
+`session_id` is accepted for API compatibility but does not pin a batch slot.
+To measure a running route, set `STRATA_TURN_TOKEN` to the loopback bridge
+credential and run `scripts/bench-turn.py --base-url http://127.0.0.1:PORT
+--model <served-model-id>` from a network namespace that can reach that port.
+The stdlib-only script sends 60 ticks by default and prints latency, cache,
+retry and token totals.
+
 The **Strata** screen, for the administrator, shows the engine state and
 Strata's log. While a model is served it has two tabs: **Strata**, Strata's
 own web app with its live GPU, speed and cache monitor, and **Status**.

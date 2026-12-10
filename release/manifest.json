@@ -5,6 +5,19 @@
   "feature_set": [
     "strata.inference"
   ],
+  "engine_routes": {
+    "list": [
+      {
+        "path": "turn",
+        "description": "One experimental micro-turn with first-token listen probability and a threshold retry",
+        "max_body_kb": 256,
+        "accept": ["application/json"],
+        "produce": ["application/json"],
+        "timeout_s": 10,
+        "usage": {"unit": "tokens"}
+      }
+    ]
+  },
   "sandbox": {
     "network": "internet",
     "listen": "loopback",

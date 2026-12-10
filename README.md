@@ -25,7 +25,7 @@ program compiled for Qwen4-35B-A3B's shape) and `engine/strata-inkling`
 | `src/runtime.rs` | where the Strata runtime lives: `STRATA_RUNTIME_DIR`, `build/runtime` of the source, or the pinned release asset |
 | `src/gguf.rs` | GGUF header reader: architecture, layer count, shards, the n-gram table's shard |
 | `src/proxy.rs` | loopback server behind the POM plugin proxy: Strata's web app and monitor with the API key added |
-| `runtime/pom_strata_server.py` | Strata's own server plus `POST /pom/generate`, the route the POM gateway uses |
+| `runtime/pom_strata_server.py` | Strata's own server plus `POST /pom/generate` and the experimental `POST /pom/route/turn` engine route |
 | `cmake/pom-static-cuda.cmake` | links Strata with the static cudart/cuBLAS/cuBLASLt, as the POM links llama.cpp |
 | `docker/` | the runtime build image (the POM's `nvidia/cuda:13.4.1-devel-ubuntu24.04`) and its script |
 | `strata.lock` | the Strata repository and branch (the engine vendors its own ggml and gguf-py) |
@@ -48,6 +48,20 @@ program compiled for Qwen4-35B-A3B's shape) and `engine/strata-inkling`
 `engine.*` are neither `peer.*` nor `rpc.*`: no other machine and no browser
 reaches them. The POM calls them from the runtime of a deployment
 (`crates/node/src/inference/plugin_engine.rs` in the POM repository).
+
+The inference service also declares the experimental `turn` engine route. A
+client calls it as `POST /v1/engines/strata/turn` (the node forwards it to
+`POST /pom/route/turn`) with `{model, messages}` or `{model, prompt}`. It
+generates greedily with thinking disabled and up to 20 first-token alternatives;
+when `listen_threshold` is supplied and a reply starts with `listen_prefix`
+below that probability, it retries once with those candidate tokens banned.
+The response includes `text`, `listen`, `p_listen`, `attempts`, first-position
+`top` alternatives, token usage and timings. Retry requires an engine that
+supports both logprobs and `logit_bias`; unsupported builds return an explicit
+error. `max_tokens` defaults to 16 (maximum 256). Strata does not expose a
+request-level session selector: append-only messages benefit from its native
+longest-prefix prompt cache; `session_id` is accepted for client compatibility
+but does not pin a batch slot.
 
 ## Build
 

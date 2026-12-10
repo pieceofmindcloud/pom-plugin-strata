@@ -554,6 +554,8 @@ impl Snapshot {
             "version": self.runtime_version,
             "detail": detail.map(|text| text.chars().take(190).collect::<String>()),
             "architectures": gguf::ARCHITECTURES,
+            // Experimental micro-turn route used by low-latency voice loops.
+            "routes": [{"path": "turn"}],
             // A POM slice of a model runs as one stage of a split across machines.
             "stages": true,
             // Only Flash-Next runs in slices: the POM offers Qwen3.6 as the whole model only (stage_architectures).
@@ -2487,6 +2489,7 @@ mod tests {
         assert_eq!(snapshot.status_json()["earlier_stage"], false);
         assert!(snapshot.status_json().to_string().find("\"k\"").is_none());
         assert_eq!(snapshot.service()["kind"], "inference");
+        assert_eq!(snapshot.service()["routes"][0]["path"], "turn");
         assert_eq!(snapshot.service()["status"], "waiting");
         assert_eq!(snapshot.service()["stages"], true);
         assert_eq!(
