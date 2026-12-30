@@ -266,6 +266,21 @@ fn all() -> Vec<Setting> {
                 "O mesmo prompt e as mesmas configurações dão a mesma resposta: todo expert que falta na placa é calculado na GPU (--deterministic). Mais lento num modelo que não cabe na placa. Motores Qwen.",
             ),
         ),
+        Setting {
+            min: Some(0.0),
+            ..setting(
+                "prefill_yield_tokens",
+                "integer",
+                (
+                    "Prompt piece beside running answers (tokens)",
+                    "With several requests at once, a long prompt is read in pieces of this many tokens, and every running answer writes one token between two pieces, instead of stalling until the prompt is read (--prefill-yield-tokens, e.g. 512). The prompt itself is read slower. Empty: the engine's default; 0: off. Qwen engines.",
+                ),
+                (
+                    "Pedaço do prompt ao lado de respostas em curso (tokens)",
+                    "Com várias requisições ao mesmo tempo, um prompt longo é lido em pedaços deste tamanho, e cada resposta em curso escreve um token entre dois pedaços, em vez de parar até o prompt ser lido (--prefill-yield-tokens, por exemplo 512). O prompt em si é lido mais devagar. Vazio: o padrão do motor; 0: desligado. Motores Qwen.",
+                ),
+            )
+        },
         setting(
             "qwen4_loop",
             "boolean",
@@ -326,8 +341,8 @@ fn all() -> Vec<Setting> {
         setting(
             "lazy_load",
             "boolean",
-            ("Lazy load", "Starts without loading the model; the first request loads it (text only)."),
-            ("Carga sob demanda", "Sobe sem carregar o modelo; a primeira requisição o carrega (só texto)."),
+            ("Lazy load", "Starts without loading the model; the first request loads it."),
+            ("Carga sob demanda", "Sobe sem carregar o modelo; a primeira requisição o carrega."),
         ),
         setting(
             "mtp",
@@ -415,11 +430,11 @@ mod tests {
     fn the_schema_names_every_key_once_with_both_languages() {
         let schema = schema();
         let entries = schema.as_array().unwrap();
-        assert_eq!(entries.len(), 29);
+        assert_eq!(entries.len(), 30);
         let mut keys: Vec<&str> = entries.iter().map(|e| e["key"].as_str().unwrap()).collect();
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 29);
+        assert_eq!(keys.len(), 30);
         for entry in entries {
             assert!(entry["label"]["en"].is_string() && entry["label"]["pt-BR"].is_string());
         }

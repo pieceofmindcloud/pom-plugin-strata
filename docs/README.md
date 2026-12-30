@@ -205,6 +205,7 @@ Besides Strata's own settings, the deployment's engine card offers these engine 
 - **Experts in RAM (GB)** and **Experts from the SSD**: how much RAM holds the experts that do not fit the cards, and reading the rest from the SSD, so a machine with little RAM still runs the model (slower).
 - **Parked conversations on disk (MiB)** and **Keep parked conversations across restarts**: the conversations the RAM cannot keep go to disk instead of being dropped, and can survive an engine restart (Qwen engines).
 - **Deterministic answers**: the same prompt and settings give the same answer (Qwen engines).
+- **Prompt piece beside running answers (tokens)**: with several requests at once, a long prompt is read in pieces of this size and every running answer writes a token between two pieces (`--prefill-yield-tokens`, Qwen engines).
 - **Qwen4 Loop adapter**: off keeps Qwen4-35B-A3B from using the Loop file beside it.
 - **Inkling slot cache (MiB)** and **Inkling conversation cache (GB)**: Inkling-2-Mini's caches for conversations its slots would overwrite.
 

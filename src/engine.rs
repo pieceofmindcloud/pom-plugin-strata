@@ -105,6 +105,9 @@ pub struct EngineOptions {
     pub conversation_spill_mib: Option<u64>,
     /// `--conversation-spill-persist`: parked conversations on disk survive a restart.
     pub conversation_spill_persist: bool,
+    /// `--prefill-yield-tokens N`: a prompt read beside running answers goes in N-token pieces, one decode step of
+    /// every answer between two (0: off; unset: the engine's default).
+    pub prefill_yield_tokens: Option<u64>,
     /// Qwen4-35B-A3B's Loop adapter (`--loop-adapter`), when its file lies beside the model; `false` leaves it out.
     pub qwen4_loop: bool,
 }
@@ -129,6 +132,9 @@ impl EngineOptions {
                 .remove("conversation_spill_mib")
                 .and_then(|value| value.as_u64()),
             conversation_spill_persist: flag(settings, "conversation_spill_persist"),
+            prefill_yield_tokens: settings
+                .remove("prefill_yield_tokens")
+                .and_then(|value| value.as_u64()),
             qwen4_loop: settings
                 .remove("qwen4_loop")
                 .and_then(|value| value.as_bool())
@@ -156,6 +162,9 @@ impl EngineOptions {
         }
         if self.conversation_spill_persist {
             args.push("--conversation-spill-persist".into());
+        }
+        if let Some(tokens) = self.prefill_yield_tokens {
+            args.extend(["--prefill-yield-tokens".to_string(), tokens.to_string()]);
         }
         args
     }
@@ -2407,6 +2416,26 @@ mod tests {
         stage.link = Link::from_json(&json!({})).unwrap();
         assert!(stage.link.is_some());
         assert!(conversation_cache_args(&stage).is_empty());
+    }
+
+    #[test]
+    fn the_prompt_piece_is_an_engine_flag_of_the_qwen_engines() {
+        let load = |settings: Value| {
+            LoadRequest::from_json(&json!({"model_path": abs("/m/x.gguf"), "settings": settings}))
+                .unwrap()
+        };
+        let request = load(json!({"prefill_yield_tokens": 512}));
+        // Strata's rules never see it
+        assert!(!request.settings.contains_key("prefill_yield_tokens"));
+        assert_eq!(
+            request.options.args(gguf::STRATA_ARCHITECTURE),
+            ["--prefill-yield-tokens", "512"]
+        );
+        assert!(request.options.args(gguf::INKLING_ARCHITECTURE).is_empty());
+        assert!(load(json!({}))
+            .options
+            .args(gguf::STRATA_ARCHITECTURE)
+            .is_empty());
     }
 
     #[test]
