@@ -78,7 +78,7 @@ jobs:
             entries+=("$(jq -cn --arg platform "$1" --argjson runner "$3" --arg ext "$4" --arg runtimes "$5" \
               '{platform:$platform, runner:$runner, ext:$ext, runtimes:$runtimes}')")
           }
-          add linux-x86_64   "$LINUX"   '"ubuntu-24.04"' so    'strata-runtime-linux-x86_64.tar.gz strata-runtime-hip-linux-x86_64.tar.gz'
+          add linux-x86_64   "$LINUX"   '"ubuntu-24.04"' so    'strata-runtime-linux-x86_64.tar.zst strata-runtime-hip-linux-x86_64.tar.zst'
           add macos-aarch64  "$MACOS"   "$mac"           dylib 'strata-runtime-macos-aarch64.tar.gz'
           add windows-x86_64 "$WINDOWS" '"windows-2022"' dll   'strata-runtime-windows-x86_64.tar.gz'
           [[ "$LINUX" != true ]] || backends+=(cuda hip)
@@ -158,7 +158,7 @@ jobs:
             || { echo 'no runtimes in the strata-runtime release: run "Build Strata runtime" first, or this one with build_runtime' >&2; exit 1; }
           for asset in $RUNTIMES; do
             [[ -f "runtimes/$asset" ]] || { echo "strata-runtime has no $asset: build it with \"Build Strata runtime\"" >&2; exit 1; }
-            echo "$asset: $(tar -xzOf "runtimes/$asset" runtime/RUNTIME.json | tr -d '\n ')"
+            echo "$asset: $(scripts/runtime-info.sh "runtimes/$asset" | tr -d '\n ')"
           done
         env:
           GH_TOKEN: ${{ github.token }}

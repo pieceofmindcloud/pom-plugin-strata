@@ -114,8 +114,8 @@ jobs:
               --arg engine_key "$engine" --arg runtime_key "$runtime" \
               '{backend:$backend, runner:$runner, asset:$asset, commit:$commit, engine_key:$engine_key, runtime_key:$runtime_key}')")
           }
-          add cuda         '"ubuntu-24.04"' strata-runtime-linux-x86_64.tar.gz
-          add hip          '"ubuntu-24.04"' strata-runtime-hip-linux-x86_64.tar.gz
+          add cuda         '"ubuntu-24.04"' strata-runtime-linux-x86_64.tar.zst
+          add hip          '"ubuntu-24.04"' strata-runtime-hip-linux-x86_64.tar.zst
           add metal        "$mac"           strata-runtime-macos-aarch64.tar.gz
           add cuda-windows '"windows-2022"' strata-runtime-windows-x86_64.tar.gz
           if ((${#entries[@]})); then
@@ -269,12 +269,16 @@ jobs:
     if: ${{ needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       # what strata-runtime has now, then what this run built on top: the description covers all of them
       - name: The runtimes already published
         shell: bash
         run: |
           mkdir -p runtimes
-          gh release download strata-runtime --repo "$GITHUB_REPOSITORY" --dir runtimes --pattern '*.tar.gz' 2>/dev/null || true
+          gh release download strata-runtime --repo "$GITHUB_REPOSITORY" --dir runtimes --pattern '*.tar.gz' --pattern '*.tar.zst' 2>/dev/null || true
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -287,11 +291,17 @@ jobs:
       - name: Describe the runtimes
         shell: bash
         run: |
-          cp -f built/*.tar.gz runtimes/
+          for archive in built/*.tar.*; do
+            [[ "$archive" != *.key ]] || continue
+            # the same runtime under another compression is the one this replaces
+            name="$(basename "$archive")"
+            rm -f "runtimes/${name%.tar.*}".tar.*
+            cp "$archive" runtimes/
+          done
           {
-            for archive in runtimes/*.tar.gz; do
+            for archive in runtimes/*.tar.*; do
               printf '%s\n' "$(basename "$archive")"
-              tar -xzOf "$archive" runtime/RUNTIME.json
+              scripts/runtime-info.sh "$archive"
               printf 'sha256 %s\n\n' "$(sha256sum "$archive" | cut -d' ' -f1)"
             done
           } | tee RUNTIME.txt

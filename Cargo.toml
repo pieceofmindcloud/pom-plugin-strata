@@ -15,6 +15,7 @@ serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 ureq = { version = "2", features = ["json"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

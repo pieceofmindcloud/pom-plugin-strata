@@ -10,7 +10,7 @@
 #   Windows x86_64 natively under Git Bash with MSVC and the CUDA toolkit
 #                  (scripts/build-runtime-windows.sh).
 # With --archive it also writes the release asset
-# dist-release/strata-runtime[-hip]-<platform>.tar.gz.
+# dist-release/strata-runtime[-hip]-<platform>.tar.zst on Linux, .tar.gz elsewhere.
 #
 # The engine is the slow part: with ENGINE_KEY set (scripts/runtime-key.sh) a
 # compiled engine kept in build/cache/engine/<backend> under the same key is
@@ -168,20 +168,20 @@ elif ((hip && native)); then
     HIP_ARCHITECTURES="$hip_archs" STRATA_COMMIT="$STRATA_COMMIT" LLAMA_CPP_COMMIT="$LLAMA_CPP_COMMIT" \
     RUNTIME_VERSION="$version" "$root/docker/build-runtime-hip-in-container.sh"
   runtime_dir=runtime-hip
-  asset_name=strata-runtime-hip-linux-x86_64.tar.gz
+  asset_name=strata-runtime-hip-linux-x86_64.tar.zst
 elif ((hip)); then
   image="pom-plugin-strata-runtime:rocm${rocm_version}"
   docker build "${docker_build_args[@]}" --build-arg ROCM_VERSION="$rocm_version" \
     -f "$root/docker/runtime-hip.Dockerfile" -t "$image" "$root"
   runtime_dir=runtime-hip
-  asset_name=strata-runtime-hip-linux-x86_64.tar.gz
+  asset_name=strata-runtime-hip-linux-x86_64.tar.zst
   arch_env=(-e HIP_ARCHITECTURES="$hip_archs")
 else
   image="pom-plugin-strata-runtime:cuda${cuda_version}"
   docker build "${docker_build_args[@]}" --build-arg CUDA_VERSION="$cuda_version" \
     -f "$root/docker/runtime.Dockerfile" -t "$image" "$root"
   runtime_dir=runtime
-  asset_name=strata-runtime-linux-x86_64.tar.gz
+  asset_name=strata-runtime-linux-x86_64.tar.zst
   arch_env=(-e CUDA_ARCHITECTURES="$archs")
 fi
 
@@ -211,8 +211,15 @@ if ((archive)); then
   # (macOS's tar has no --transform; its runtime is already runtime/)
   transform=()
   [[ "$runtime_dir" == runtime ]] || transform=(--transform "s,^${runtime_dir},runtime,")
-  tar -C "$root/build" -czf "$asset" "${transform[@]}" "$runtime_dir"
+  if [[ "$asset" == *.zst ]]; then
+    # The engines repeat each other's cuBLAS, a gigabyte apart: the long window stores it once, which halves the
+    # archive. A release asset must stay under 2 GiB. src/runtime.rs reads it back with the same window.
+    tar -C "$root/build" -cf - "${transform[@]}" "$runtime_dir" | zstd -9 --long=31 -T4 -q -f -o "$asset"
+  else
+    tar -C "$root/build" -czf "$asset" "${transform[@]}" "$runtime_dir"
+  fi
   sha256="$("$root/scripts/sha256.sh" "$asset")"
   size="$(wc -c < "$asset" | tr -d '[:space:]')"
+  ((size < 2147483648)) || { echo "build-runtime: $asset_name has $size bytes: GitHub takes no release asset of 2 GiB or more" >&2; exit 1; }
   printf 'runtime_asset=%s\nruntime_sha256=%s\nruntime_size=%s\n' "$asset" "$sha256" "$size"
 fi

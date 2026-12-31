@@ -27,7 +27,7 @@
 //! Linux POM node image already has one.
 
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 include!(concat!(env!("OUT_DIR"), "/runtime_release.rs"));
@@ -116,6 +116,27 @@ pub fn has_release(backend: Backend) -> bool {
     !backend.release().0.is_empty()
 }
 
+/// The window the Linux archives are compressed with (`zstd --long=31`,
+/// `scripts/build-runtime.sh`): the engines repeat each other's cuBLAS more
+/// than a gigabyte apart. Decompressing takes that much memory for a moment.
+const ZSTD_WINDOW_LOG: u32 = 31;
+
+/// Reads a runtime archive's tar, whichever way it was compressed: zstd or
+/// gzip, told apart by the first bytes.
+fn decompressor(mut file: std::fs::File) -> std::io::Result<Box<dyn Read>> {
+    let mut magic = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(4)
+        .read_to_end(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    if magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        decoder.window_log_max(ZSTD_WINDOW_LOG)?;
+        return Ok(Box::new(decoder));
+    }
+    Ok(Box::new(flate2::read::GzDecoder::new(file)))
+}
+
 /// Downloads, verifies and unpacks the pinned runtime. `progress` gets the
 /// bytes read so far and the expected total.
 pub fn install(
@@ -130,7 +151,7 @@ pub fn install(
     }
     let holder = target.parent().ok_or("bad runtime directory")?;
     std::fs::create_dir_all(holder).map_err(|error| error.to_string())?;
-    let archive = holder.join("runtime.tar.gz.part");
+    let archive = holder.join("runtime.part");
     let response = ureq::get(url)
         .call()
         .map_err(|error| format!("download failed: {error}"))?;
@@ -161,7 +182,7 @@ pub fn install(
     let _ = std::fs::remove_dir_all(&unpacked);
     std::fs::create_dir_all(&unpacked).map_err(|error| error.to_string())?;
     let file = std::fs::File::open(&archive).map_err(|error| error.to_string())?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut tar = tar::Archive::new(decompressor(file).map_err(|error| error.to_string())?);
     tar.set_preserve_permissions(true);
     for entry in tar.entries().map_err(|error| error.to_string())? {
         let mut entry = entry.map_err(|error| error.to_string())?;
@@ -181,5 +202,47 @@ pub fn install(
         Ok(target)
     } else {
         Err("the runtime archive is incomplete".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tar_with(name: &str, content: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, name, content).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn read_back(compressed: &[u8], label: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!(
+            "pom-strata-decompressor-{}-{label}",
+            std::process::id()
+        ));
+        std::fs::write(&path, compressed).unwrap();
+        let mut tar = Vec::new();
+        let result = decompressor(std::fs::File::open(&path).unwrap())
+            .and_then(|mut reader| reader.read_to_end(&mut tar));
+        let _ = std::fs::remove_file(&path);
+        result.unwrap();
+        tar
+    }
+
+    #[test]
+    fn archives_unpack_from_gzip_and_from_zstd_with_the_long_window() {
+        let tar = tar_with("runtime/RUNTIME.json", b"{}");
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, &tar).unwrap();
+        assert_eq!(read_back(&gzip.finish().unwrap(), "gz"), tar);
+
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(ZSTD_WINDOW_LOG).unwrap();
+        std::io::Write::write_all(&mut encoder, &tar).unwrap();
+        assert_eq!(read_back(&encoder.finish().unwrap(), "zst"), tar);
     }
 }

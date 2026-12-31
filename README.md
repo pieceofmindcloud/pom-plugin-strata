@@ -128,8 +128,10 @@ platform's runner, pinned to that platform's runtimes from `strata-runtime`
 workflow, which builds only what changed). The release `v<version>` gets, per
 platform, the library (`pom-plugin-strata-<platform>.so|dylib|dll`),
 `pom-plugin-<platform>.json` and the runtime archives
-(`strata-runtime-<platform>.tar.gz`, plus `strata-runtime-hip-linux-x86_64.tar.gz`
-on Linux), whose URLs, sizes and SHA-256 the library pins; a node downloads and
+(`strata-runtime-<platform>.tar.gz`; on Linux `strata-runtime-linux-x86_64.tar.zst`
+and `strata-runtime-hip-linux-x86_64.tar.zst`, compressed with zstd's 2 GiB window
+because GitHub takes no asset of 2 GiB or more: unpacking takes about 2 GB of
+memory for a few seconds), whose URLs, sizes and SHA-256 the library pins; a node downloads and
 verifies the runtime its GPUs need on first use.
 
 ## Known limits
