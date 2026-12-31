@@ -114,7 +114,7 @@ host ROCm). Keep `HIP_ARCHITECTURES` within that family.
 same command: `scripts/build-runtime.sh` runs `scripts/build-runtime-macos.sh`
 (the Metal engine; Command Line Tools, cmake, ninja) or, under Git Bash in the
 MSVC environment with `CUDA_PATH`, `scripts/build-runtime-windows.sh` (CUDA,
-with cuBLAS's DLLs beside the engine). Both carry a standalone CPython 3.12 in
+with cuBLAS's DLLs beside the engine, and cudart's with CUDA 12). Both carry a standalone CPython 3.12 in
 `python/`, since those nodes have no Python of the POM image. The Windows one
 loads `runtime/pom_winpipe.py` at every start (`sitecustomize.py`).
 

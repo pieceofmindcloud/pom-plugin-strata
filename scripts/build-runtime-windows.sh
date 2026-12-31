@@ -10,8 +10,9 @@
 # Layout, the Linux one with Windows names:
 #   engine/strata.exe, engine/strata-q4-lite.exe (the q4_lite build, Qwen4-35B-A3B),
 #   engine/strata-inkling.exe when it builds, engine/strata-vision.exe and
-#   the DLLs they load, beside them: Strata's own and cuBLAS (Windows has no
-#   static cuBLAS; cudart is static), so a node needs only the NVIDIA driver
+#   the DLLs they load, beside them: Strata's own, cuBLAS (Windows has no
+#   static cuBLAS) and, with CUDA 12, cudart (static with CUDA 13), so a node
+#   needs only the NVIDIA driver
 #   python/                     a standalone CPython 3.12 (python/python.exe)
 #   pylib/, strata/, pom_*.py   as on Linux
 set -euo pipefail
@@ -57,6 +58,14 @@ if [[ -n "${ENGINE_KEY:-}" && -f "$engine_cache/ENGINE.key" && "$(cat "$engine_c
 else
   echo "== engine: CUDA $("$CUDA_PATH/bin/nvcc.exe" --version | sed -n 's/.*release \([0-9.]*\).*/\1/p'), archs $archs"
   build="$cache/build-engine"
+  # With CUDA 12 the static cudart does not link: Strata also links cudart.lib, and the two define the same symbols
+  # (LNK2005). It takes the DLL there, which is Strata's own default on Windows, and the runtime carries it.
+  cudart=Static
+  dlls=(cublas64_ cublasLt64_)
+  if "$CUDA_PATH/bin/nvcc.exe" --version | grep -q 'release 12\.'; then
+    cudart=Shared
+    dlls+=(cudart64_)
+  fi
   # engine/ holds the CMake project and its vendored ggml (Strata's tools/packaging/build_cuda_windows.py)
   common=(-DCMAKE_BUILD_TYPE=Release
     -DSTRATA_ENABLE_CUDA=ON
@@ -64,7 +73,7 @@ else
     -DSTRATA_PORTABLE=ON
     -DSTRATA_Q6K_EXPERTS=ON
     -DCMAKE_CUDA_ARCHITECTURES="$archs"
-    -DCMAKE_CUDA_RUNTIME_LIBRARY=Static
+    -DCMAKE_CUDA_RUNTIME_LIBRARY="$cudart"
     -DCMAKE_CUDA_COMPILER="$(win "$CUDA_PATH/bin/nvcc.exe")"
     -DCUDAToolkit_ROOT="$(win "$CUDA_PATH")")
   cmake -G Ninja "${launcher[@]}" -S "$(win "$src/engine")" -B "$(win "$build")" "${common[@]}" -DSTRATA_BUILD_INKLING=ON
@@ -82,9 +91,9 @@ else
     -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_INKLING=OFF
   cmake --build "$(win "$build-q4lite")" --target strata -j "$jobs"
   cp "$build-q4lite/strata.exe" "$out.tmp/engine/strata-q4-lite.exe"
-  # Strata's own DLLs (strata_kq.dll and the like), then cuBLAS from the toolkit (bin/x64 from CUDA 13 on, bin before)
+  # Strata's own DLLs (strata_kq.dll and the like), then CUDA's from the toolkit (bin/x64 from CUDA 13 on, bin before)
   find "$build" -maxdepth 1 -name '*.dll' -exec cp {} "$out.tmp/engine/" \;
-  for dll in cublas64_ cublasLt64_; do
+  for dll in "${dlls[@]}"; do
     found="$(find "$CUDA_PATH/bin" -maxdepth 2 -name "${dll}*.dll" | head -1)"
     [[ -n "$found" ]] || { echo "build-runtime-windows: no ${dll}*.dll in $CUDA_PATH/bin" >&2; exit 1; }
     cp "$found" "$out.tmp/engine/"
@@ -101,8 +110,20 @@ else
   cp "$vision" "$out.tmp/engine/"
   find "$(dirname "$vision")" -maxdepth 1 -name '*.dll' -exec cp {} "$out.tmp/engine/" \;
 
+  # every CUDA DLL a program or DLL of the engine loads has to be beside it: a node has only the driver's
+  for binary in "$out.tmp/engine/"*.exe "$out.tmp/engine/"*.dll; do
+    needs="$(dumpbin.exe -nologo -dependents "$(win "$binary")")" \
+      || { echo "build-runtime-windows: dumpbin could not read $binary" >&2; exit 1; }
+    for dll in $(grep -oiE '(cudart|cublas|cublasLt)64_[0-9]+\.dll' <<<"$(grep -v '^Dump of file' <<<"$needs")" | sort -u); do
+      [[ -f "$out.tmp/engine/$dll" ]] \
+        || { echo "build-runtime-windows: $(basename "$binary") needs $dll, which the runtime does not carry" >&2; exit 1; }
+    done
+  done
   # the engine must start: a missing DLL fails here, not on a user's node (no GPU needed for --version)
-  "$out.tmp/engine/strata-vision.exe" --version >/dev/null
+  for program in strata strata-q4-lite strata-vision; do
+    "$out.tmp/engine/$program.exe" --version >/dev/null \
+      || { echo "build-runtime-windows: $program.exe does not start" >&2; exit 1; }
+  done
   if [[ -n "${ENGINE_KEY:-}" ]]; then
     rm -rf "$engine_cache" && mkdir -p "$engine_cache"
     cp -a "$out.tmp/engine" "$engine_cache/engine"
