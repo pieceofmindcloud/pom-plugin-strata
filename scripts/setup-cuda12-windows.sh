@@ -28,7 +28,8 @@ for part in "${parts[@]}"; do
   [[ "$(sha256sum "$work/part.zip" | awk '{print $1}')" == "$sha256" ]] \
     || { echo "setup-cuda12-windows: $name does not match its SHA-256" >&2; exit 1; }
   mkdir "$work/unpacked"
-  unzip -q "$work/part.zip" -d "$work/unpacked"
+  # Git Bash may have no unzip; Windows' own tar reads zip files
+  "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$work/part.zip")" -C "$(cygpath -w "$work/unpacked")"
   # each archive holds one folder, with the toolkit's own bin/, include/, lib/
   cp -r "$work/unpacked"/*/. "$target/"
   rm -rf "$work/unpacked" "$work/part.zip"
