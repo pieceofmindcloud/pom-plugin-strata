@@ -13,6 +13,7 @@
 //! a runtime directory built by `scripts/build-runtime.sh` (`runtime`).
 
 pub mod app;
+pub mod cuda;
 pub mod engine;
 pub mod gguf;
 pub mod proxy;

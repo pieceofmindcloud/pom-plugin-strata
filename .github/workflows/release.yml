@@ -3,9 +3,9 @@ name: Publish release
 # Manual entry point. One release v<version> with a library per selected
 # platform, each built on its own runner and pinned to that platform's Strata
 # runtimes, which go to the release beside it:
-#   linux-x86_64   .so,    CUDA and HIP runtimes
+#   linux-x86_64   .so,    CUDA 13, CUDA 12 and HIP runtimes
 #   macos-aarch64  .dylib, Metal runtime (Apple Silicon)
-#   windows-x86_64 .dll,   CUDA runtime
+#   windows-x86_64 .dll,   CUDA 13 and CUDA 12 runtimes
 #
 # The library never compiles Strata: the runtimes are the latest ones of the
 # release `strata-runtime`, which runtime.yml builds. With "build_runtime"
@@ -78,12 +78,12 @@ jobs:
             entries+=("$(jq -cn --arg platform "$1" --argjson runner "$3" --arg ext "$4" --arg runtimes "$5" \
               '{platform:$platform, runner:$runner, ext:$ext, runtimes:$runtimes}')")
           }
-          add linux-x86_64   "$LINUX"   '"ubuntu-24.04"' so    'strata-runtime-linux-x86_64.tar.zst strata-runtime-hip-linux-x86_64.tar.zst'
+          add linux-x86_64   "$LINUX"   '"ubuntu-24.04"' so    'strata-runtime-linux-x86_64.tar.zst strata-runtime-cuda12-linux-x86_64.tar.zst strata-runtime-hip-linux-x86_64.tar.zst'
           add macos-aarch64  "$MACOS"   "$mac"           dylib 'strata-runtime-macos-aarch64.tar.gz'
-          add windows-x86_64 "$WINDOWS" '"windows-2022"' dll   'strata-runtime-windows-x86_64.tar.gz'
-          [[ "$LINUX" != true ]] || backends+=(cuda hip)
+          add windows-x86_64 "$WINDOWS" '"windows-2022"' dll   'strata-runtime-windows-x86_64.tar.gz strata-runtime-cuda12-windows-x86_64.tar.gz'
+          [[ "$LINUX" != true ]] || backends+=(cuda cuda12 hip)
           [[ "$MACOS" != true ]] || backends+=(metal)
-          [[ "$WINDOWS" != true ]] || backends+=(cuda-windows)
+          [[ "$WINDOWS" != true ]] || backends+=(cuda-windows cuda12-windows)
           ((${#entries[@]})) || { echo 'select at least one platform' >&2; exit 2; }
           echo "matrix=$(printf '%s\n' "${entries[@]}" | jq -cs '{include: .}')" >> "$GITHUB_OUTPUT"
           echo "backends=$(IFS=,; echo "${backends[*]}")" >> "$GITHUB_OUTPUT"
@@ -166,9 +166,13 @@ jobs:
 
       - name: Build and package
         run: |
-          set -- $RUNTIMES
-          export STRATA_RUNTIME_ARCHIVE="runtimes/$1"
-          if [[ -n "${2:-}" ]]; then export STRATA_RUNTIME_HIP_ARCHIVE="runtimes/$2"; fi
+          for asset in $RUNTIMES; do
+            case "$asset" in
+              strata-runtime-cuda12-*) export STRATA_RUNTIME_CUDA12_ARCHIVE="runtimes/$asset" ;;
+              strata-runtime-hip-*) export STRATA_RUNTIME_HIP_ARCHIVE="runtimes/$asset" ;;
+              *) export STRATA_RUNTIME_ARCHIVE="runtimes/$asset" ;;
+            esac
+          done
           ./scripts/package.sh --platform "${{ matrix.platform }}" --version "${{ inputs.version }}" \
             --repository "${{ github.repository }}" | tee package.txt
           mkdir -p release

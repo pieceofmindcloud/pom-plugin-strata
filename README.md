@@ -22,10 +22,12 @@ program compiled for Qwen4-35B-A3B's shape) and `engine/strata-inkling`
 |---|---|
 | `src/lib.rs` | plugin ABI v1 entry point (`pom_strata_plugin_v1`) and the `query` operations |
 | `src/engine.rs` | manager thread: prepares the model (Strata's pack tool, or `src/prepare.py` for Qwen4-35B-A3B and Inkling-2-Mini), starts and stops Strata's server, follows its readiness |
-| `src/runtime.rs` | where the Strata runtime lives: `STRATA_RUNTIME_DIR`, `build/runtime` of the source, or the pinned release asset |
+| `src/runtime.rs` | where the Strata runtime lives: `STRATA_RUNTIME_DIR`, `build/runtime` of the source, or the pinned release asset; one per backend |
+| `src/cuda.rs` | the CUDA the NVIDIA driver supports, which picks the CUDA 13 or the CUDA 12 runtime |
 | `src/gguf.rs` | GGUF header reader: architecture, layer count, shards, the n-gram table's shard |
 | `src/proxy.rs` | loopback server behind the POM plugin proxy: Strata's web app and monitor with the API key added |
 | `runtime/pom_strata_server.py` | Strata's own server plus `POST /pom/generate` and the experimental `POST /pom/route/turn` engine route |
+| `runtime/pom_winpipe.py` | Windows only: what `subprocess` uses for its pipes when the sandbox refuses `CreatePipe` |
 | `cmake/pom-static-cuda.cmake` | links Strata with the static cudart/cuBLAS/cuBLASLt, as the POM links llama.cpp |
 | `docker/` | the runtime build image (the POM's `nvidia/cuda:13.4.1-devel-ubuntu24.04`) and its script |
 | `strata.lock` | the Strata repository and branch (the engine vendors its own ggml and gguf-py) |
@@ -90,6 +92,15 @@ follow the POM's defaults. Without `STRATA_SOURCE_DIR` the script clones
 library finds `build/runtime` through the source mount, so nothing has to be
 downloaded.
 
+**NVIDIA drivers before 580** cannot run CUDA 13: those nodes get the CUDA 12
+runtime (driver 528 or newer on Windows, 525 on Linux), built by the same
+script with `--cuda12` into `build/cuda12/runtime` (`CUDA12_ARCHITECTURES`,
+default `86`, and `CUDA12_VERSION`, default `12.9.1`). On Windows `CUDA_PATH`
+must be a CUDA 12 toolkit: `scripts/setup-cuda12-windows.sh <folder>` puts one
+together from NVIDIA's archives. The plugin asks the driver once, when it
+starts (`src/cuda.rs`); `STRATA_CUDA=12` or `13` in the node's environment
+overrides it.
+
 **AMD cards** run the HIP runtime: `scripts/build-runtime.sh --hip` builds it
 into `build/runtime-hip`, carrying the ROCm libraries the engine needs. CI
 builds it in ROCm's image (tens of GB). On a development machine, run
@@ -104,11 +115,12 @@ same command: `scripts/build-runtime.sh` runs `scripts/build-runtime-macos.sh`
 (the Metal engine; Command Line Tools, cmake, ninja) or, under Git Bash in the
 MSVC environment with `CUDA_PATH`, `scripts/build-runtime-windows.sh` (CUDA,
 with cuBLAS's DLLs beside the engine). Both carry a standalone CPython 3.12 in
-`python/`, since those nodes have no Python of the POM image.
+`python/`, since those nodes have no Python of the POM image. The Windows one
+loads `runtime/pom_winpipe.py` at every start (`sitecustomize.py`).
 
 **Runtimes** are built by the `Build Strata runtime` workflow
-(`.github/workflows/runtime.yml`): one per backend - Linux CUDA and HIP, macOS
-Metal, Windows CUDA - each on its own runner, from the head of the Strata
+(`.github/workflows/runtime.yml`): one per backend - Linux CUDA 13, CUDA 12 and HIP,
+macOS Metal, Windows CUDA 13 and CUDA 12 - each on its own runner, from the head of the Strata
 branch `strata.lock` names, published to the release `strata-runtime` (its
 `RUNTIME.txt` names their Strata commit). Nothing is compiled twice
 (`scripts/runtime-key.sh`): a runtime whose key (Strata commit, build files,
@@ -128,8 +140,8 @@ platform's runner, pinned to that platform's runtimes from `strata-runtime`
 workflow, which builds only what changed). The release `v<version>` gets, per
 platform, the library (`pom-plugin-strata-<platform>.so|dylib|dll`),
 `pom-plugin-<platform>.json` and the runtime archives
-(`strata-runtime-<platform>.tar.gz`; on Linux `strata-runtime-linux-x86_64.tar.zst`
-and `strata-runtime-hip-linux-x86_64.tar.zst`, compressed with zstd's 2 GiB window
+(`strata-runtime-<platform>.tar.gz` and, for CUDA 12, `strata-runtime-cuda12-<platform>.tar.gz`;
+on Linux `.tar.zst`, with `strata-runtime-hip-linux-x86_64.tar.zst` too, compressed with zstd's 2 GiB window
 because GitHub takes no asset of 2 GiB or more: unpacking takes about 2 GB of
 memory for a few seconds), whose URLs, sizes and SHA-256 the library pins; a node downloads and
 verifies the runtime its GPUs need on first use.
@@ -157,6 +169,9 @@ verifies the runtime its GPUs need on first use.
   Silicon Mac (M1 or newer, macOS 15 or newer, Metal). The macOS and Windows
   builds are new and not yet validated on a node: the layer-slice stage link
   on Metal and AMD cards on Windows are untested or absent.
+- The CUDA 12 runtime is built for the cards up to sm_90; an RTX 50 on a
+  driver before 580 runs the code the driver compiles from it, slower to start
+  than with CUDA 13. Updating the driver to 580 or newer is the better way.
 - The model is prepared once per file into `<POM database dir>/strata/packs/`
   (about 1.5 GB for the IQ3_XXS file). The MTP draft layer is used only when a
   prepared one is found (see the guide).

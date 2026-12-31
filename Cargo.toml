@@ -17,5 +17,8 @@ tar = "0.4"
 ureq = { version = "2", features = ["json"] }
 zstd = { version = "0.13", default-features = false }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libloading = "0.8"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

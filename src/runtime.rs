@@ -15,7 +15,10 @@
 //!    it is unpacked.
 //!
 //! One runtime per GPU backend. The main one is the platform's: CUDA for
-//! NVIDIA cards on Linux and Windows, Metal on an Apple Silicon Mac. On Linux
+//! NVIDIA cards on Linux and Windows, Metal on an Apple Silicon Mac. That CUDA is
+//! 13; an NVIDIA driver too old for it (before 580) gets the CUDA 12 runtime -
+//! `STRATA_RUNTIME_CUDA12_DIR`, `build/cuda12/runtime`,
+//! `STRATA_RUNTIME_CUDA12_URL` - which `nvidia` picks (`crate::cuda`). On Linux
 //! there is also HIP for AMD cards - `STRATA_RUNTIME_HIP_DIR`,
 //! `build/runtime-hip`, `STRATA_RUNTIME_HIP_URL` - which carries the ROCm
 //! libraries the engine needs in its `lib/` (a POM node has none). A process
@@ -37,6 +40,8 @@ include!(concat!(env!("OUT_DIR"), "/runtime_release.rs"));
 pub enum Backend {
     /// The platform's own: CUDA on Linux and Windows, Metal on macOS.
     Main,
+    /// NVIDIA cards whose driver is older than CUDA 13.
+    Cuda12,
     /// AMD cards on Linux.
     Hip,
 }
@@ -46,6 +51,7 @@ impl Backend {
         match self {
             Backend::Main if cfg!(target_os = "macos") => "metal",
             Backend::Main => "cuda",
+            Backend::Cuda12 => "cuda12",
             Backend::Hip => "hip",
         }
     }
@@ -53,8 +59,33 @@ impl Backend {
     fn release(self) -> (&'static str, &'static str, u64) {
         match self {
             Backend::Main => (RUNTIME_URL, RUNTIME_SHA256, RUNTIME_SIZE),
+            Backend::Cuda12 => (
+                RUNTIME_CUDA12_URL,
+                RUNTIME_CUDA12_SHA256,
+                RUNTIME_CUDA12_SIZE,
+            ),
             Backend::Hip => (RUNTIME_HIP_URL, RUNTIME_HIP_SHA256, RUNTIME_HIP_SIZE),
         }
+    }
+}
+
+/// The runtime this node's NVIDIA cards run on (a Mac's own on macOS): CUDA 13,
+/// or CUDA 12 when that is what the driver supports. `Err` says why no engine
+/// can run.
+pub fn nvidia() -> Result<Backend, String> {
+    if cfg!(target_os = "macos") {
+        return Ok(Backend::Main);
+    }
+    let driver = crate::cuda::driver_version();
+    let asked = std::env::var("STRATA_CUDA").ok();
+    match crate::cuda::choose(driver, asked.as_deref()) {
+        crate::cuda::Choice::Cuda13 => Ok(Backend::Main),
+        crate::cuda::Choice::Cuda12 => Ok(Backend::Cuda12),
+        crate::cuda::Choice::TooOld => Err(
+            "this node's NVIDIA driver is too old for Strata: update it to 528 or newer on \
+             Windows, 525 or newer on Linux (580 or newer for the CUDA 13 engine)"
+                .into(),
+        ),
     }
 }
 
@@ -97,6 +128,7 @@ pub fn version_of(dir: &Path) -> Option<String> {
 pub fn local_runtime(backend: Backend) -> Option<PathBuf> {
     let (variable, dev) = match backend {
         Backend::Main => ("STRATA_RUNTIME_DIR", DEV_RUNTIME_DIR),
+        Backend::Cuda12 => ("STRATA_RUNTIME_CUDA12_DIR", DEV_RUNTIME_CUDA12_DIR),
         Backend::Hip => ("STRATA_RUNTIME_HIP_DIR", DEV_RUNTIME_HIP_DIR),
     };
     if let Some(dir) = std::env::var_os(variable).map(PathBuf::from) {

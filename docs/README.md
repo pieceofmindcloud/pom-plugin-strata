@@ -107,7 +107,10 @@ slice's layers across the cards (`--layer-split auto`) and the first and last
 card meet the machines before and after it.
 
 A node whose GPUs are AMD runs the HIP runtime (ROCm, its libraries carried
-in the runtime); a node with NVIDIA cards runs the CUDA one. One Strata
+in the runtime); a node with NVIDIA cards runs the CUDA one: CUDA 13 with driver
+580 or newer, CUDA 12 with an older one (528 or newer on Windows, 525 on
+Linux), chosen by the plugin when it starts. `STRATA_CUDA=12` or `13` in the
+node's environment overrides the choice. One Strata
 process runs one backend, so a machine with both kinds takes two POM nodes
 (one per kind) and two slices, and the hidden state crosses between them like
 between machines. The AMD node's container needs `/dev/kfd` and `/dev/dri`. The POM carries them between the machines, signed, over
@@ -193,7 +196,7 @@ workspace.
 
 - One Strata process runs one GPU backend: CUDA for NVIDIA cards of compute
   capability 7.5 or newer, HIP for the wave32 AMD families (RDNA2 to RDNA4,
-  Strix Halo). A release carries both runtimes for those families; a
+  Strix Halo). A release carries the runtimes for those families; a
   development build only the architectures of `CUDA_ARCHITECTURES` /
   `HIP_ARCHITECTURES` (default sm_86 and sm_120, and gfx1101).
 - Images are not sent to Strata.

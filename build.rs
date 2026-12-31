@@ -50,13 +50,18 @@ fn require_built_ui(root: &str, dist: &Path) {
 }
 
 /// The Strata runtimes this library runs, one per GPU backend: the release
-/// assets pinned by the package script (`STRATA_RUNTIME_*` for CUDA,
-/// `STRATA_RUNTIME_HIP_*` for HIP), and the development directories next to
+/// assets pinned by the package script (`STRATA_RUNTIME_*` for the platform's
+/// own, `STRATA_RUNTIME_CUDA12_*` for CUDA 12, `STRATA_RUNTIME_HIP_*` for HIP), and the development directories next to
 /// this source.
 fn runtime_release(root: &str) -> String {
     let mut out = String::new();
     for (prefix, constant, dev) in [
         ("STRATA_RUNTIME", "RUNTIME", "build/runtime"),
+        (
+            "STRATA_RUNTIME_CUDA12",
+            "RUNTIME_CUDA12",
+            "build/cuda12/runtime",
+        ),
         ("STRATA_RUNTIME_HIP", "RUNTIME_HIP", "build/runtime-hip"),
     ] {
         for key in ["URL", "SHA256", "SIZE"] {

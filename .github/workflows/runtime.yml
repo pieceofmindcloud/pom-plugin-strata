@@ -3,9 +3,10 @@ name: Build Strata runtime
 # The Strata runtimes (engine, server, app and their Python packages), built
 # from the head of the Strata branch strata.lock names, one per platform and
 # backend, each on a runner of its own:
-#   linux-x86_64   CUDA (NVIDIA) and HIP (AMD), in the POM's build images
+#   linux-x86_64   CUDA 13 and CUDA 12 (NVIDIA) and HIP (AMD), in the POM's build images
 #   macos-aarch64  Metal (Apple Silicon)
-#   windows-x86_64 CUDA (NVIDIA)
+#   windows-x86_64 CUDA 13 and CUDA 12 (NVIDIA)
+# CUDA 13 needs driver 580 or newer; the CUDA 12 runtimes are for the older ones.
 # They are published to the release `strata-runtime`, replacing the previous
 # ones, where the plugin release (release.yml) takes them without building them.
 #
@@ -20,9 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: 'Backends to consider (comma separated): cuda, hip, metal, cuda-windows'
+        description: 'Backends to consider (comma separated): cuda, cuda12, hip, metal, cuda-windows, cuda12-windows'
         type: string
-        default: 'cuda,hip,metal,cuda-windows'
+        default: 'cuda,cuda12,hip,metal,cuda-windows,cuda12-windows'
       force:
         description: 'Build even when strata-runtime already has the same runtime'
         type: boolean
@@ -41,7 +42,7 @@ on:
     inputs:
       platforms:
         type: string
-        default: 'cuda,hip,metal,cuda-windows'
+        default: 'cuda,cuda12,hip,metal,cuda-windows,cuda12-windows'
       force:
         type: boolean
         default: false
@@ -58,10 +59,13 @@ permissions:
 env:
   # Turing to Blackwell: what CUDA 13 compiles for.
   CUDA_ARCHITECTURES: '75;80;86;89;90;100;120'
+  # The same cards with CUDA 12.9; newer ones run the PTX of the last one, which the driver compiles.
+  CUDA12_ARCHITECTURES: '75;80;86;89;90'
   # RDNA2 to RDNA4 and Strix Halo, the wave32 families Strata's HIP kernels target.
   HIP_ARCHITECTURES: 'gfx1030;gfx1100;gfx1101;gfx1102;gfx1151;gfx1200;gfx1201'
   # The CUDA toolkit of the Windows build (Strata's own Windows engine is built with 13.0).
   CUDA_WINDOWS_VERSION: '13.0.2'
+  CUDA12_VERSION: '12.9.1'
 
 jobs:
   plan:
@@ -85,7 +89,7 @@ jobs:
             printf '%s' "${pin:-$head}"
           }
           if [[ -n "$PINS" ]]; then
-            tr ',' '\n' <<<"$PINS" | grep -vE '^ *(cuda|hip|metal|cuda-windows)=[0-9a-f]{40} *$' | grep . \
+            tr ',' '\n' <<<"$PINS" | grep -vE '^ *(cuda|cuda12|hip|metal|cuda-windows|cuda12-windows)=[0-9a-f]{40} *$' | grep . \
               && { echo 'strata_commits: use backend=<full 40-character commit>, comma separated' >&2; exit 2; }
           fi
           # the keys of the runtimes strata-runtime has now
@@ -115,9 +119,11 @@ jobs:
               '{backend:$backend, runner:$runner, asset:$asset, commit:$commit, engine_key:$engine_key, runtime_key:$runtime_key}')")
           }
           add cuda         '"ubuntu-24.04"' strata-runtime-linux-x86_64.tar.zst
+          add cuda12       '"ubuntu-24.04"' strata-runtime-cuda12-linux-x86_64.tar.zst
           add hip          '"ubuntu-24.04"' strata-runtime-hip-linux-x86_64.tar.zst
           add metal        "$mac"           strata-runtime-macos-aarch64.tar.gz
           add cuda-windows '"windows-2022"' strata-runtime-windows-x86_64.tar.gz
+          add cuda12-windows '"windows-2022"' strata-runtime-cuda12-windows-x86_64.tar.gz
           if ((${#entries[@]})); then
             echo "build=true" >> "$GITHUB_OUTPUT"
             echo "matrix=$(printf '%s\n' "${entries[@]}" | jq -cs '{include: .}')" >> "$GITHUB_OUTPUT"
@@ -127,7 +133,7 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ github.token }}
-          PLATFORMS: ${{ inputs.platforms || 'cuda,hip,metal,cuda-windows' }}
+          PLATFORMS: ${{ inputs.platforms || 'cuda,cuda12,hip,metal,cuda-windows,cuda12-windows' }}
           FORCE: ${{ inputs.force && 'true' || 'false' }}
           PINS: ${{ inputs.strata_commits }}
           MAC_RUNNER: ${{ inputs.mac_runner || 'macos-26' }}
@@ -208,13 +214,13 @@ jobs:
       # Also when the engine comes from its cache: build-runtime-windows.sh checks nvcc before it looks there.
       - name: CUDA toolkit cache (Windows)
         id: cuda
-        if: ${{ runner.os == 'Windows' }}
+        if: ${{ matrix.backend == 'cuda-windows' }}
         uses: actions/cache@v4
         with:
           path: C:\cuda
           key: cuda-windows-${{ env.CUDA_WINDOWS_VERSION }}
       - name: CUDA toolkit (Windows)
-        if: ${{ runner.os == 'Windows' }}
+        if: ${{ matrix.backend == 'cuda-windows' }}
         shell: pwsh
         run: |
           $v = $env:CUDA_WINDOWS_VERSION
@@ -230,10 +236,27 @@ jobs:
           "CUDA_PATH=C:\cuda" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "C:\cuda\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
+      # CUDA 12 comes as archives with their SHA-256, about 650 MB: nothing to install, nothing to cache.
+      - name: CUDA 12 toolkit (Windows)
+        if: ${{ matrix.backend == 'cuda12-windows' }}
+        run: |
+          scripts/setup-cuda12-windows.sh /c/cuda12
+          echo 'CUDA_PATH=C:\cuda12' >> "$GITHUB_ENV"
+          echo 'C:\cuda12\bin' >> "$GITHUB_PATH"
+
+      - name: The pipe substitutes (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        run: cd runtime && python -m unittest -v test_pom_winpipe
+
       - name: Build the ${{ matrix.backend }} runtime
         run: |
           flags=()
-          [[ "${{ matrix.backend }}" != hip ]] || flags=(--hip)
+          case "${{ matrix.backend }}" in
+            hip) flags=(--hip) ;;
+            cuda12*) flags=(--cuda12) ;;
+          esac
+          # the folder the cache steps keep, whichever backend
+          export STRATA_BUILD_CACHE_DIR="$PWD/build/cache"
           # no version: a runtime serves several plugin releases, and RUNTIME.json names its Strata commit
           ./scripts/build-runtime.sh --archive ${flags[@]+"${flags[@]}"}
           test -f "dist-release/${{ matrix.asset }}"
@@ -296,7 +319,7 @@ jobs:
             # the same runtime under another compression is the one this replaces
             name="$(basename "$archive")"
             rm -f "runtimes/${name%.tar.*}".tar.*
-            cp "$archive" runtimes/
+            ln "$archive" runtimes/
           done
           {
             for archive in runtimes/*.tar.*; do

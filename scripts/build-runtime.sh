@@ -6,11 +6,13 @@
 #                  engine needs: on a development machine with the host ROCm
 #                  of scripts/setup-host-rocm.sh, natively with it; in CI (or
 #                  with --image) in ROCm's image, tens of GB;
+#                  With --cuda12, for NVIDIA drivers before 580, with the CUDA
+#                  12 toolkit into build/cuda12/runtime/ (Windows too);
 #   macOS aarch64  natively, the Metal engine (scripts/build-runtime-macos.sh);
 #   Windows x86_64 natively under Git Bash with MSVC and the CUDA toolkit
 #                  (scripts/build-runtime-windows.sh).
 # With --archive it also writes the release asset
-# dist-release/strata-runtime[-hip]-<platform>.tar.zst on Linux, .tar.gz elsewhere.
+# dist-release/strata-runtime[-cuda12|-hip]-<platform>.tar.zst on Linux, .tar.gz elsewhere.
 #
 # The engine is the slow part: with ENGINE_KEY set (scripts/runtime-key.sh) a
 # compiled engine kept in build/cache/engine/<backend> under the same key is
@@ -27,7 +29,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # Large engine intermediates may live on another volume; the runtime stays at build/runtime.
-cache_dir="${STRATA_BUILD_CACHE_DIR:-$root/build/cache}"
+cache_dir="${STRATA_BUILD_CACHE_DIR:-}"
 # shellcheck disable=SC1091
 source "$root/strata.lock"
 archs="${CUDA_ARCHITECTURES:-86;120}"
@@ -35,6 +37,7 @@ hip_archs="${HIP_ARCHITECTURES:-gfx1101}"
 cuda_version="${CUDA_VERSION:-13.4.1}"
 rocm_version="${ROCM_VERSION:-7.2.4}"
 hip=0
+cuda12=0
 native=0
 image_only=0
 strata_source="${STRATA_SOURCE_DIR:-}"
@@ -46,11 +49,13 @@ usage() {
   printf '%s\n' \
     'Usage: scripts/build-runtime.sh [--archive] [--worktree] [--version <semver>]' \
     '  --worktree builds STRATA_SOURCE_DIR as it is on disk (development; incremental, not for a release)' \
+    '  --cuda12   the CUDA 12 runtime (NVIDIA drivers before 580, build/cuda12/runtime) instead of the CUDA 13 one' \
     '  --hip      the AMD runtime (ROCm image, build/runtime-hip) instead of the CUDA one' \
     '  --native   with --hip: build on this host with ROCM_PATH (e.g. AMD'"'"'s TheRock wheels), no image' \
     '             (the default outside CI when scripts/setup-host-rocm.sh installed one)' \
     '  --image    with --hip: build in ROCm'"'"'s image even when the host has a ROCm (what CI does)' \
     'Environment: CUDA_ARCHITECTURES (default "86;120", the POM default),' \
+    '  CUDA12_ARCHITECTURES (default "86") and CUDA12_VERSION (default 12.9.1) with --cuda12,' \
     '  HIP_ARCHITECTURES (default "gfx1101"), ROCM_VERSION (default 7.2.4),' \
     '  CUDA_VERSION (default 13.4.1, the POM default),' \
     '  STRATA_SOURCE_DIR (a local Strata git checkout to take the branch head from),' \
@@ -61,6 +66,7 @@ while (($# > 0)); do
   case "$1" in
     --archive) archive=1; shift ;;
     --worktree) worktree=1; shift ;;
+    --cuda12) cuda12=1; shift ;;
     --hip) hip=1; shift ;;
     --native) native=1; shift ;;
     --image) image_only=1; shift ;;
@@ -69,6 +75,18 @@ while (($# > 0)); do
     *) printf 'build-runtime: unknown option %s\n' "$1" >&2; exit 2 ;;
   esac
 done
+
+((hip == 0 || cuda12 == 0)) || { echo 'build-runtime: --cuda12 and --hip are different runtimes' >&2; exit 2; }
+# where the runtime and the engine intermediates go: the two CUDA builds share neither
+out_root="$root/build"
+if ((cuda12)); then
+  out_root="$root/build/cuda12"
+  archs="${CUDA12_ARCHITECTURES:-86}"
+  cuda_version="${CUDA12_VERSION:-12.9.1}"
+  cache_dir="${cache_dir:-$root/build/cache/cuda12}"
+fi
+cache_dir="${cache_dir:-$root/build/cache}"
+mkdir -p "$out_root"
 
 # A development machine with the host ROCm of scripts/setup-host-rocm.sh
 # builds the HIP runtime with it; CI keeps ROCm's image (ROCM_VERSION).
@@ -85,6 +103,7 @@ fi
 
 work="$root/build/runtime-src"
 ((hip == 0)) || work="$root/build/runtime-hip-src"
+((cuda12 == 0)) || work="$out_root/runtime-src"
 if ((worktree)); then
   [[ -n "$strata_source" && -f "$strata_source/engine/CMakeLists.txt" ]] \
     || { echo 'build-runtime: --worktree needs STRATA_SOURCE_DIR, a Strata checkout with engine/' >&2; exit 2; }
@@ -152,13 +171,28 @@ if [[ "$host_os" != linux ]]; then
   ((hip == 0)) || { echo 'build-runtime: --hip builds on Linux only' >&2; exit 2; }
   runtime_dir=runtime
   if [[ "$host_os" == macos ]]; then
+    ((cuda12 == 0)) || { echo 'build-runtime: --cuda12 builds on Linux and Windows only' >&2; exit 2; }
     asset_name=strata-runtime-macos-aarch64.tar.gz
   else
     asset_name=strata-runtime-windows-x86_64.tar.gz
+    if ((cuda12)); then
+      asset_name=strata-runtime-cuda12-windows-x86_64.tar.gz
+      "${CUDA_PATH:?--cuda12 needs CUDA_PATH, a CUDA 12 toolkit (scripts/setup-cuda12-windows.sh)}/bin/nvcc.exe" --version \
+        | grep -q 'release 12\.' || { echo "build-runtime: $CUDA_PATH is not a CUDA 12 toolkit" >&2; exit 2; }
+    fi
   fi
-  SRC_DIR="$work" OUT_DIR="$root/build/$runtime_dir" CACHE_DIR="$cache_dir" \
+  SRC_DIR="$work" OUT_DIR="$out_root/$runtime_dir" CACHE_DIR="$cache_dir" CUDA_ARCHITECTURES="$archs" \
     STRATA_COMMIT="$STRATA_COMMIT" LLAMA_CPP_COMMIT="$LLAMA_CPP_COMMIT" RUNTIME_VERSION="$version" \
     ENGINE_KEY="${ENGINE_KEY:-}" "$root/scripts/build-runtime-${host_os}.sh"
+  if [[ "$host_os" == windows ]]; then
+    # a Windows that refuses CreatePipe in the plugin's sandbox: every Python of the runtime gets the substitutes
+    site="$out_root/$runtime_dir/python/Lib/site-packages"
+    cp "$root/runtime/pom_winpipe.py" "$site/pom_winpipe.py"
+    printf 'import pom_winpipe\n\npom_winpipe.install()\n' > "$site/sitecustomize.py"
+    "$out_root/$runtime_dir/python/python.exe" -c \
+      'import _winapi, pom_winpipe, sys; sys.exit(_winapi.CreatePipe is not pom_winpipe.create_pipe)' \
+      || { echo 'build-runtime: the pipe substitutes are not installed in the runtime Python' >&2; exit 1; }
+  fi
 elif ((hip && native)); then
   [[ -n "${ROCM_PATH:-}" && -x "$ROCM_PATH/llvm/bin/clang++" ]] \
     || { echo 'build-runtime: --native needs ROCM_PATH with llvm/bin/clang++ (a ROCm with the HIP development files)' >&2; exit 2; }
@@ -182,6 +216,7 @@ else
     -f "$root/docker/runtime.Dockerfile" -t "$image" "$root"
   runtime_dir=runtime
   asset_name=strata-runtime-linux-x86_64.tar.zst
+  ((cuda12 == 0)) || asset_name=strata-runtime-cuda12-linux-x86_64.tar.zst
   arch_env=(-e CUDA_ARCHITECTURES="$archs")
 fi
 
@@ -198,11 +233,11 @@ fi
   -v "$work:/src:ro" \
   -v "$root:/plugin:ro" \
   -v "$cache_dir:/work" \
-  -v "$root/build:/out" \
+  -v "$out_root:/out" \
   "$image"
 
 # Strata's app (web shell, host server and the Node.js it runs on), next to the engine and server
-"$root/scripts/build-app.sh" "$work" "$root/build/$runtime_dir"
+"$root/scripts/build-app.sh" "$work" "$out_root/$runtime_dir"
 
 if ((archive)); then
   mkdir -p "$root/dist-release"
@@ -214,9 +249,9 @@ if ((archive)); then
   if [[ "$asset" == *.zst ]]; then
     # The engines repeat each other's cuBLAS, a gigabyte apart: the long window stores it once, which halves the
     # archive. A release asset must stay under 2 GiB. src/runtime.rs reads it back with the same window.
-    tar -C "$root/build" -cf - "${transform[@]}" "$runtime_dir" | zstd -9 --long=31 -T4 -q -f -o "$asset"
+    tar -C "$out_root" -cf - "${transform[@]}" "$runtime_dir" | zstd -9 --long=31 -T4 -q -f -o "$asset"
   else
-    tar -C "$root/build" -czf "$asset" "${transform[@]}" "$runtime_dir"
+    tar -C "$out_root" -czf "$asset" "${transform[@]}" "$runtime_dir"
   fi
   sha256="$("$root/scripts/sha256.sh" "$asset")"
   size="$(wc -c < "$asset" | tr -d '[:space:]')"

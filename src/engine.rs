@@ -229,7 +229,8 @@ impl Link {
 }
 
 impl LoadRequest {
-    /// The backend this load runs on: CUDA on the node's NVIDIA cards, HIP on
+    /// The backend this load runs on: CUDA on the node's NVIDIA cards (`Main`
+    /// here, whichever CUDA `runtime::nvidia` picked for the node), HIP on
     /// its AMD ones when it has no NVIDIA card (a process runs one backend).
     pub fn backend(&self) -> runtime::Backend {
         if self.gpus.is_empty() && !self.amd_gpus.is_empty() {
@@ -242,7 +243,7 @@ impl LoadRequest {
     /// The cards of this load, numbered as its backend's runtime numbers them.
     pub fn backend_gpus(&self) -> &[u32] {
         match self.backend() {
-            runtime::Backend::Main => &self.gpus,
+            runtime::Backend::Main | runtime::Backend::Cuda12 => &self.gpus,
             runtime::Backend::Hip => &self.amd_gpus,
         }
     }
@@ -949,9 +950,19 @@ impl Manager {
                 .filter(|dir| runtime::is_runtime(dir))
         });
         self.update(|snapshot| snapshot.runtime_hip = hip);
-        let cuda = runtime::local_runtime(runtime::Backend::Main).or_else(|| {
-            runtime::installed_dir(&self.store, runtime::Backend::Main)
-                .filter(|dir| runtime::is_runtime(dir))
+        let backend = match runtime::nvidia() {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.append_log(&format!("[pom] {error}"));
+                self.update(|snapshot| snapshot.runtime_error = Some(error));
+                return;
+            }
+        };
+        if backend == runtime::Backend::Cuda12 {
+            self.append_log("[pom] this NVIDIA driver runs CUDA 12: using the CUDA 12 engine");
+        }
+        let cuda = runtime::local_runtime(backend).or_else(|| {
+            runtime::installed_dir(&self.store, backend).filter(|dir| runtime::is_runtime(dir))
         });
         if let Some(dir) = cuda {
             let version = runtime::version_of(&dir);
@@ -961,17 +972,20 @@ impl Manager {
             });
             return;
         }
-        if !runtime::has_release(runtime::Backend::Main) {
+        if !runtime::has_release(backend) {
+            let (dir, option) = match backend {
+                runtime::Backend::Cuda12 => ("build/cuda12/runtime", " --cuda12"),
+                _ => ("build/runtime", ""),
+            };
             self.update(|snapshot| {
-                snapshot.runtime_error = Some(
-                    "no Strata runtime: this is a development build without build/runtime \
-                     (run scripts/build-runtime.sh in the plugin source)"
-                        .into(),
-                )
+                snapshot.runtime_error = Some(format!(
+                    "no Strata runtime: this is a development build without {dir} \
+                     (run scripts/build-runtime.sh{option} in the plugin source)"
+                ))
             });
             return;
         }
-        self.install(runtime::Backend::Main);
+        self.install(backend);
     }
 
     /// Downloads the pinned runtime of `backend` on a thread (poll_installer).
