@@ -171,7 +171,7 @@ jobs:
       # A compiled engine under the same key: the runtime is assembled around it, nothing is compiled.
       - name: Engine cache
         id: engine
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: build/cache/engine
           key: engine-${{ matrix.backend }}-${{ matrix.engine_key }}
@@ -179,7 +179,7 @@ jobs:
       # The newest compiler cache of this backend comes back; this run saves its own at the end.
       - name: Compiler cache
         if: ${{ steps.engine.outputs.cache-hit != 'true' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: build/cache/ccache
           key: ccache-${{ matrix.backend }}-${{ github.run_id }}
@@ -238,6 +238,21 @@ jobs:
           ./scripts/build-runtime.sh --archive ${flags[@]+"${flags[@]}"}
           test -f "dist-release/${{ matrix.asset }}"
           printf '%s' "${{ matrix.runtime_key }}" > "dist-release/${{ matrix.asset }}.key"
+
+      # Saved by steps of their own, also after a failure: actions/cache saves only when the job passes, and a failure
+      # after the compilation would throw hours away. ENGINE.key is written last, so a cache with it is complete.
+      - name: Save the engine
+        if: ${{ !cancelled() && steps.engine.outputs.cache-hit != 'true' && hashFiles('build/cache/engine/**/ENGINE.key') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/cache/engine
+          key: engine-${{ matrix.backend }}-${{ matrix.engine_key }}
+      - name: Save the compiler cache
+        if: ${{ !cancelled() && steps.engine.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/cache/ccache
+          key: ccache-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v4
         with:

@@ -42,7 +42,12 @@ actual="$("$root/scripts/sha256.sh" "$archive")"
   || { rm -f "$archive"; echo "build-app: the Node.js archive does not match SHASUMS256.txt" >&2; exit 1; }
 rm -rf "$cache/$dist"
 if [[ "$ext" == zip ]]; then
-  unzip -q "$archive" -d "$cache"
+  # GitHub's Windows image no longer has unzip in Git Bash; Windows' own tar (bsdtar) reads zip, Git Bash's does not
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$archive" -d "$cache"
+  else
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$cache")"
+  fi
   node_bin="$cache/$dist"
   node_lib="$cache/$dist/node_modules"
 else
