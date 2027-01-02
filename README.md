@@ -27,7 +27,7 @@ program compiled for Qwen4-35B-A3B's shape) and `engine/strata-inkling`
 | `src/gguf.rs` | GGUF header reader: architecture, layer count, shards, the n-gram table's shard |
 | `src/proxy.rs` | loopback server behind the POM plugin proxy: Strata's web app and monitor with the API key added |
 | `runtime/pom_strata_server.py` | Strata's own server plus `POST /pom/generate` and the experimental `POST /pom/route/turn` engine route |
-| `runtime/pom_winpipe.py` | Windows only: what `subprocess` uses for its pipes when the sandbox refuses `CreatePipe` |
+| `runtime/pom_winpipe.py` | Windows only: pipes and the start of the engine when the sandbox refuses `CreatePipe` or the engine's thread |
 | `cmake/pom-static-cuda.cmake` | links Strata with the static cudart/cuBLAS/cuBLASLt, as the POM links llama.cpp |
 | `docker/` | the runtime build image (the POM's `nvidia/cuda:13.4.1-devel-ubuntu24.04`) and its script |
 | `strata.lock` | the Strata repository and branch (the engine vendors its own ggml and gguf-py) |

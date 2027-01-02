@@ -192,6 +192,10 @@ if [[ "$host_os" != linux ]]; then
     "$out_root/$runtime_dir/python/python.exe" -c \
       'import _winapi, pom_winpipe, sys; sys.exit(_winapi.CreatePipe is not pom_winpipe.create_pipe)' \
       || { echo 'build-runtime: the pipe substitutes are not installed in the runtime Python' >&2; exit 1; }
+    # Strata's own start of an engine, with the bridge's way to let it run
+    (cd "$out_root/$runtime_dir" && python/python.exe -c \
+      'import os, sys; sys.path.insert(0, os.getcwd()); import pom_strata_server as b; b.resume_in_sandbox(); from serve import winjob; sys.exit(winjob.start_contained([sys.executable, "-c", "pass"]).wait(60))') \
+      || { echo 'build-runtime: the runtime does not start a contained process' >&2; exit 1; }
   fi
 elif ((hip && native)); then
   [[ -n "${ROCM_PATH:-}" && -x "$ROCM_PATH/llvm/bin/clang++" ]] \

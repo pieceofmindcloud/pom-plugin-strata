@@ -1634,7 +1634,17 @@ def apply_pom_settings(argv: list[str]) -> None:
     path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
 
 
+def resume_in_sandbox() -> None:
+    """On Windows, lets Strata start its engine where the sandbox hides the engine's thread (pom_winpipe.py)."""
+    if os.name != "nt":
+        return
+    import pom_winpipe
+    from serve import winjob
+    winjob._resume = pom_winpipe.resumer(winjob._resume)
+
+
 def main() -> int:
+    resume_in_sandbox()
     apply_pom_settings(sys.argv)
     S.make_handler = make_handler(S.make_handler)
     return S.main()

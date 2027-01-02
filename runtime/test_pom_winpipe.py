@@ -1,4 +1,4 @@
-"""Each substitute pipe carries a child's stdin, stdout and end of file (Windows only)."""
+"""Each substitute pipe carries a child's stdin, stdout and end of file, and a suspended child runs (Windows only)."""
 
 import faulthandler
 import os
@@ -10,6 +10,31 @@ import pom_winpipe as P
 
 ECHO = "import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(d[::-1]); sys.stderr.write('err')"
 LINES = "import sys\nfor line in sys.stdin: print('got ' + line.strip(), flush=True)"
+
+# A process whose default permissions leave itself out, as on the machines that refuse CreatePipe: what fails there
+# without the substitutes, then the same with them.
+LOCKED_OUT = r"""
+import subprocess, sys
+import pom_winpipe as P
+P._set_default_dacl(["SY"])
+def refused():
+    try:
+        for handle in P._create_pipe(None, 0): P._k32.CloseHandle(handle)
+    except PermissionError:
+        return True
+    return False
+assert refused(), "CreatePipe was not refused"
+P.install()
+child = subprocess.Popen([sys.executable, "-c", "print('ran')"], stdout=subprocess.PIPE, creationflags=0x4)
+assert P._chosen == "token", P._chosen
+assert not refused(), "the default permissions were not mended"
+def otherwise(pid): raise AssertionError("no thread handle was kept")
+assert P.resumer(otherwise)(child.pid)
+assert child.communicate(timeout=30)[0].strip() == b"ran"
+assert not P._suspended
+inner = "import pom_winpipe as P; [P._k32.CloseHandle(h) for h in P._create_pipe(None, 0)]; print('inherited')"
+print(subprocess.run([sys.executable, "-c", inner], stdout=subprocess.PIPE, timeout=30).stdout.decode().strip())
+"""
 
 
 def setUpModule():
@@ -75,6 +100,20 @@ class Pipes(unittest.TestCase):
                 self.assertEqual(child.stdout.read(), "")
                 self.assertEqual(child.wait(30), 0)
                 child.stdout.close()
+
+    def test_a_process_left_out_of_its_own_permissions(self):
+        here = os.path.dirname(os.path.abspath(P.__file__))
+        done = subprocess.run([sys.executable, "-c", LOCKED_OUT], capture_output=True, text=True, timeout=90,
+                              env={**os.environ, "PYTHONPATH": here})
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "inherited"), done.stderr)
+
+    def test_a_suspended_child_waits_for_resume(self):
+        child = subprocess.Popen([sys.executable, "-c", "print('ran')"], stdout=subprocess.PIPE, creationflags=0x4)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            child.wait(2)
+        self.assertTrue(P.resumer(lambda pid: False)(child.pid))
+        self.assertEqual(child.communicate(timeout=30)[0].strip(), b"ran")
+        self.assertFalse(P.resumer(lambda pid: False)(child.pid))   # the handle is used once
 
     def test_devnull_works(self):
         done = subprocess.run([sys.executable, "-c", "import sys; print(len(sys.stdin.read())); sys.exit(3)"],
